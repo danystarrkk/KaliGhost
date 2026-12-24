@@ -11,6 +11,7 @@
 ![Distros](https://img.shields.io/badge/Distros-Fedora%20%7C%20Debian%20%7C%20Arch-5FA8D3?style=flat-square)
 ![Shells](https://img.shields.io/badge/Shells-Bash%20%7C%20Zsh%20%7C%20Fish%20%7C%20POSIX-73C991?style=flat-square)
 ![nftables](https://img.shields.io/badge/nftables-%3E%3D%201.0-4B5563?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/License-MIT-D97706?style=flat-square)](./LICENSE)
 
 </div>
 
@@ -20,7 +21,7 @@
 
 - **Soporte multi-distro automático:** detecta la familia desde `/etc/os-release` (`ID` / `ID_LIKE`, con fallback por gestor) para **Fedora/RHEL** (`dnf`, con `xhost`), **Debian/Ubuntu/Mint/Pop!_OS/Kali** (`apt-get`) y **Arch/Manjaro/EndeavourOS/CachyOS/Garuda** (`pacman`).
 - **Imagen `kali-rolling` minimalista con GUI acelerada:** incluye el runtime OpenGL/GLX/EGL (`libgl1`, `libglx0`, `libegl1`, `libgl1-mesa-dri`, `libglx-mesa0`) requerido por Kitty, acceso GPU por GID (`/dev/dri`) y manejo condicional de SELinux (`--security-opt label=disable` únicamente cuando `getenforce` existe y está activo).
-- **Red L2 real sobre Wi-Fi (`macvlan` + `nftables`):** supera la limitación 802.11 de 3 direcciones mediante MAC-NAT de Capa 2 en `table netdev wifi_bridge`, obtiene IPv4 dinámica por DHCP del router (`--ipam-driver=null`), soporta roaming automático (`kalighost-dhcp-watch` + dispatcher `99-zz-kalighost-wifi-bridge`) y convive con `bridgeqemu` sin modificar `99-qemu-wifi-bridge`.
+- **Red L2 real sobre Wi-Fi (`macvlan` + `nftables`):** supera la limitación 802.11 de 3 direcciones mediante MAC-NAT de Capa 2 en `table netdev wifi_bridge`, obtiene IPv4 dinámica por DHCP del router (`--ipam-driver=null`), soporta roaming automático (`kalighost-dhcp-watch` + dispatcher `99-zz-kalighost-wifi-bridge`) y convive con puentes Wi-Fi existentes en el host que compartan la misma tabla `nftables` (por ejemplo, setups QEMU/KVM con `99-qemu-wifi-bridge`) sin modificarlos.
 - **Passthrough interactivo y fail-closed (`pentest-usb` / `kalighost usb`):** mueve adaptadores Wi-Fi USB secundarios (`phyX`) al network namespace del contenedor (`iw phy set netns` / devolución con `nsenter`) y expone en caliente seriales Arduino/ESP32 (`/dev/ttyUSB*`, `/dev/ttyACM*`) y Bluetooth/USB (`/dev/bus/usb/*/*`), excluyendo estrictamente la interfaz padre Wi-Fi y cualquier disco del host.
 - **Runtime persistente desacoplado del repositorio:** instala el CLI en `~/.local/bin/kalighost`, los scripts en `~/.local/share/kalighost/` y la configuración no sensible en `~/.config/kalighost/env` (`0700`/`0600`), integrando `bash`, `zsh`, `fish`, `dash` y `ksh`.
 - **Salida minimalista por defecto:** `pentest` muestra únicamente `[+] Desplegando terminal...` y `[+] Terminal lista.` (con errores siempre visibles en `stderr` y flag `-v`/`--verbose` para diagnóstico completo).
@@ -78,7 +79,7 @@ Una vez instalado `~/.local/bin/kalighost` (y recargada tu shell), puedes operar
 | `pentest-renew` / `kalighost renew` | Renueva el lease DHCP en `eth0` dentro del contenedor activo sin abrir otra ventana de Kitty. |
 | `kalighost status` | Panel de diagnóstico: distro, instalación, contenedor, IP DHCP, VPN (`tun0`), watcher, `nftables` y dispatchers. |
 | `kalighost prune-macs` | Poda MACs huérfanas de `table netdev wifi_bridge` verificando contenedores Docker y VMs QEMU activas. |
-| `kalighost uninstall` | Detiene y elimina el contenedor y la red `macvlan` preservando `wifi_bridge` compartida y `bridgeqemu`. |
+| `kalighost uninstall` | Detiene y elimina el contenedor y la red `macvlan` preservando la tabla compartida `wifi_bridge` si otros puentes Wi-Fi del host la utilizan. |
 | `--dry-run` / `-y` / `--no-color` | Flags globales para previsualizar planes sin cambios, aceptar defaults o desactivar colores ANSI. |
 
 ---
@@ -136,12 +137,20 @@ flowchart LR
 - **Passthrough fail-closed con confirmación `[PLAN]`:** `usb-passthrough.sh` excluye estrictamente la interfaz padre Wi-Fi (`wlo*`/`phy0`), todas las rutas default IPv4/IPv6, padres `macvlan`, dispositivos USB que respalden el uplink del host y cualquier dispositivo de almacenamiento/bloques (`bInterfaceClass 08` / nodos `block`), revalidando justo antes de ejecutar `iw` o `mknod`.
 - **Sin secretos persistidos:** ni `Dockerfile` ni `~/.config/kalighost/env` almacenan contraseñas.
 - **SELinux respetado:** `--security-opt label=disable` se aplica únicamente si SELinux está activo, sin reetiquetar `/tmp/.X11-unix` con `:z`/`:Z`.
-- **Convivencia con `bridgeqemu`:** `99-zz-kalighost-wifi-bridge` corre después de `/etc/NetworkManager/dispatcher.d/99-qemu-wifi-bridge` y **nunca lo modifica ni destruye la tabla compartida** si hay otros invitados activos.
+- **Convivencia con puentes Wi-Fi existentes en el host:** `99-zz-kalighost-wifi-bridge` corre después de `/etc/NetworkManager/dispatcher.d/99-qemu-wifi-bridge` cuando existe en el host y **nunca lo modifica ni destruye la tabla compartida `wifi_bridge`** si otros puentes o invitados activos la comparten.
 
 ### Qué no hace (limitaciones conocidas)
 - **Tráfico directo Host ↔ Contenedor:** por diseño del driver `macvlan` en el kernel Linux, el contenedor alcanza el router, la LAN, Internet y otros invitados, pero no la IP física de la misma interfaz padre del host.
 - **Aislamiento gráfico X11 estricto:** compartir `/tmp/.X11-unix` con `xhost` permite ejecutar Kitty y apps X11/OpenGL nativamente, pero comparte el servidor X11 de la sesión gráfica del usuario.
 - **Cambio de adaptador físico padre (`wlo1` ↔ `eth0`):** el roaming entre redes Wi-Fi sobre la misma interfaz es automático; si cambias de interfaz física padre, ejecuta `kalighost setup` o `./scripts/init.sh --recreate-network`.
+
+---
+
+## Troubleshooting rápido
+
+- **`pentest` no abre la ventana de Kitty:** ejecuta `pentest --verbose` y verifica `DISPLAY` y los permisos de `xhost` en la sesión gráfica actual.
+- **Cambio de interfaz física padre (`wlo1` ↔ `eth0`):** el roaming entre redes Wi-Fi sobre la misma interfaz es automático; si cambias de adaptador físico padre, ejecuta `kalighost setup` o `./scripts/init.sh --recreate-network`.
+- **No hay ping directo del host a la IP del contenedor:** es el comportamiento esperado del driver `macvlan` en el kernel Linux (el contenedor sí alcanza router, LAN, Internet y otros invitados).
 
 ---
 
@@ -168,3 +177,9 @@ rm -rf ~/.local/bin/kalighost ~/.local/share/kalighost
 ## Aviso legal y uso ético
 
 Este proyecto está diseñado exclusivamente para **laboratorios controlados, educación en ciberseguridad y auditorías autorizadas**. El usuario es el único responsable de contar con autorización explícita antes de realizar pruebas de seguridad sobre cualquier red, sistema o dispositivo.
+
+---
+
+## Licencia
+
+Este proyecto se distribuye bajo la licencia **MIT**. Consulta el archivo [`LICENSE`](./LICENSE) para más detalles.
