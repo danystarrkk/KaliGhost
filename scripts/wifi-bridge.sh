@@ -21,9 +21,11 @@ _load_kalighost_env() {
                 cfg="${sudo_home}/.config/kalighost/env"
             fi
         fi
-        cfg="${cfg:-${HOME}/.config/kalighost/env}"
+        if [[ -z "$cfg" && -n "${HOME:-}" ]]; then
+            cfg="${HOME}/.config/kalighost/env"
+        fi
     fi
-    [[ -r "$cfg" ]] || return 0
+    [[ -n "$cfg" && -r "$cfg" ]] || return 0
 
     local line key val
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -52,12 +54,14 @@ containers and QEMU/KVM macvtap VMs work over 802.11 Wi-Fi interfaces with
 dynamic DHCP from the LAN router.
 
 Commands:
-  setup [iface] [--dry-run] [--yes] [--force] [--bounce-vms] [--renew-containers]
+  setup [iface] [--dry-run] [--yes] [--force] [--bounce-vms] [--renew-containers[=always|if-needed]]
       Idempotently create or update table netdev wifi_bridge on <iface>
       (defaults to PARENT_IFACE or the active IPv4 default-route interface).
-      Reuses a matching table without rebuilding, syncs active Docker macvlan
-      MACs, prunes stale MACs, and prompts [y/N] before rebuilding on mismatch
-      unless --yes or --force is passed.
+      Reuses a matching table without rebuilding, syncs active guest MACs,
+      prunes stale MACs (only when Docker is reachable), and prompts [y/N]
+      before rebuilding on mismatch unless --yes or --force is passed.
+      --renew-containers=if-needed renews container DHCP only when the
+      container lacks a valid IPv4 lease in <iface>'s current subnet.
 
   add-mac <mac>
       Register a guest MAC address in vm_macs and dhcp_chaddr_to_mac.
@@ -263,10 +267,15 @@ get_registered_macs() {
         | sort -u || true
 }
 
+docker_is_ready() {
+    command -v docker >/dev/null 2>&1 || return 1
+    docker info >/dev/null 2>&1
+}
+
 # Outputs "<container_id>\t<container_name>\t<mac>" for running Docker macvlan containers on <iface>.
 get_docker_macvlan_containers() {
     local target_iface="$1"
-    command -v docker >/dev/null 2>&1 || return 0
+    docker_is_ready || return 0
 
     local net_id net_name parent cid cname mac
     while IFS=$'\t' read -r net_id net_name; do
@@ -281,6 +290,12 @@ get_docker_macvlan_containers() {
             # Under --ipam-driver=null, Docker may omit .MacAddress in inspect; read eth0 directly
             if [[ -z "$mac" ]]; then
                 mac="$(docker exec "$cid" cat /sys/class/net/eth0/address 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+            fi
+            if [[ -z "$mac" ]]; then
+                mac="$(docker exec "$cid" sh -c "ip -o link show dev eth0 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i==\"link/ether\"){print \$(i+1); exit}}'" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+            fi
+            if [[ -z "$mac" ]]; then
+                warn "Could not determine eth0 MAC address for running container ${cname:-$cid}."
             fi
             printf '%s\t%s\t%s\n' "$cid" "${cname:-$cid}" "$mac"
         done < <(docker ps -q --filter "network=${net_id}" 2>/dev/null || true)
@@ -326,17 +341,55 @@ sync_docker_macvlan_macs() {
     local target_iface="$1"
     table_exists || return 0
 
-    local cid cname mac synced=0
+    if command -v docker >/dev/null 2>&1 && ! docker_is_ready; then
+        warn "Docker daemon is not reachable; cannot sync Docker macvlan MACs."
+        return 1
+    fi
+
+    local cid cname mac synced=0 rc=0
     while IFS=$'\t' read -r cid cname mac; do
-        [[ -z "$cid" || -z "$mac" ]] && continue
-        add_mac_elements "$mac"
-        info "Ensured MAC ${mac} (${cname}) in netdev ${NFT_TABLE}."
-        synced=$((synced + 1))
+        [[ -z "$cid" ]] && continue
+        if [[ -z "$mac" ]]; then
+            warn "Skipping MAC sync for container ${cname}: MAC address unavailable."
+            rc=1
+            continue
+        fi
+        if add_mac_elements "$mac"; then
+            info "Ensured MAC ${mac} (${cname}) in netdev ${NFT_TABLE}."
+            synced=$((synced + 1))
+        else
+            rc=1
+        fi
     done < <(get_docker_macvlan_containers "$target_iface")
 
-    if [[ "$synced" -eq 0 ]]; then
+    if [[ "$synced" -eq 0 && "$rc" -eq 0 ]]; then
         info "No running Docker macvlan containers found on ${target_iface}."
     fi
+    return "$rc"
+}
+
+sync_libvirt_vm_macs() {
+    local target_iface="$1"
+    table_exists || return 0
+
+    local vm mac rc=0
+    while IFS=$'\t' read -r vm mac; do
+        [[ -z "$vm" || -z "$mac" ]] && continue
+        if add_mac_elements "$mac"; then
+            info "Ensured MAC ${mac} (VM ${vm}) in netdev ${NFT_TABLE}."
+        else
+            rc=1
+        fi
+    done < <(get_libvirt_vm_interfaces "$target_iface")
+    return "$rc"
+}
+
+sync_active_guest_macs() {
+    local target_iface="$1"
+    local rc=0
+    sync_docker_macvlan_macs "$target_iface" || rc=1
+    sync_libvirt_vm_macs "$target_iface" || rc=1
+    return "$rc"
 }
 
 prune_stale_macs() {
@@ -345,6 +398,11 @@ prune_stale_macs() {
 
     if ! table_exists; then
         info "Table netdev ${NFT_TABLE} is not loaded; nothing to prune."
+        return 0
+    fi
+
+    if command -v docker >/dev/null 2>&1 && ! docker_is_ready; then
+        warn "Docker daemon is not reachable; skipping stale MAC pruning to preserve active container MACs."
         return 0
     fi
 
@@ -390,13 +448,69 @@ prune_stale_macs() {
     done
 }
 
+get_iface_ipv4_subnets() {
+    local target_iface="$1"
+    ip -4 -o route show dev "$target_iface" scope link 2>/dev/null \
+        | awk '$1 ~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+\/[0-9]+$/ {print $1}' \
+        | grep -Ev '^(169\.254\.|198\.18\.250\.)' \
+        | sort -u || true
+}
+
 renew_container_dhcp() {
     local cid="$1"
     local cname="${2:-$cid}"
+    local mode="${3:-always}"
+    local target_iface="${4:-}"
+    local host_subnets=""
+    local out=""
+    local rc=0
+
+    if [[ "$mode" == "if-needed" && -n "$target_iface" ]]; then
+        host_subnets="$(get_iface_ipv4_subnets "$target_iface" | tr '\n' ' ')"
+    fi
 
     # shellcheck disable=SC2016
-    if docker exec -u root "$cid" sh -c '
+    out="$(docker exec -u root "$cid" sh -c '
         set -eu
+        mode="$1"
+        host_subnets="$2"
+        lockfile="/run/kalighost-dhcp.lock"
+
+        has_valid_subnet_ip() {
+            cur_ip="$(ip -4 -o addr show dev eth0 scope global 2>/dev/null \
+                | awk "{print \$4}" \
+                | grep -Ev "^(169\.254\.|198\.18\.250\.)" \
+                | head -n1 || true)"
+            [ -n "$cur_ip" ] || return 1
+            [ -n "$host_subnets" ] || return 1
+            cur_subnets="$(ip -4 -o route show dev eth0 scope link 2>/dev/null \
+                | awk "\$1 ~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+\/[0-9]+$/ {print \$1}" \
+                | grep -Ev "^(169\.254\.|198\.18\.250\.)" \
+                | sort -u || true)"
+            [ -n "$cur_subnets" ] || return 1
+            for cs in $cur_subnets; do
+                for hs in $host_subnets; do
+                    if [ "$cs" = "$hs" ]; then
+                        return 0
+                    fi
+                done
+            done
+            return 1
+        }
+
+        if command -v flock >/dev/null 2>&1; then
+            exec 9>"$lockfile"
+            if ! flock -w 20 9; then
+                echo "Timed out waiting for ${lockfile}" >&2
+                exit 1
+            fi
+        fi
+
+        if [ "$mode" = "if-needed" ] && has_valid_subnet_ip; then
+            echo "SKIPPED_VALID_LEASE"
+            exit 0
+        fi
+
         ip link set dev eth0 up
         ip -4 addr flush dev eth0 2>/dev/null || true
         ip -4 route del default dev eth0 2>/dev/null || true
@@ -404,46 +518,68 @@ renew_container_dhcp() {
             dhcpcd -4 -x eth0 >/dev/null 2>&1 || true
             rm -f /var/lib/dhcpcd/*eth0*.lease /var/db/dhcpcd/*eth0*.lease 2>/dev/null || true
             if ip link show dev tun0 >/dev/null 2>&1; then
-                dhcpcd -4 -1 -L -t 15 -C hostname -C resolv.conf -G eth0 >/dev/null
+                dhcpcd -4 -1 -L -t 15 -C hostname -C resolv.conf -G eth0
             else
-                dhcpcd -4 -1 -L -t 15 -C hostname eth0 >/dev/null
+                dhcpcd -4 -1 -L -t 15 -C hostname eth0
             fi
         elif command -v dhclient >/dev/null 2>&1; then
             dhclient -4 -r eth0 >/dev/null 2>&1 || true
-            dhclient -4 -1 eth0 >/dev/null
+            dhclient -4 -1 eth0 9>&-
         elif command -v udhcpc >/dev/null 2>&1; then
-            udhcpc -i eth0 -n -q -t 8 -T 2 >/dev/null
+            udhcpc -i eth0 -n -q -t 8 -T 2
         else
             echo "No DHCP client found inside container (expected dhcpcd, dhclient, or udhcpc)" >&2
             exit 1
         fi
-    ' >/dev/null 2>&1; then
+    ' _ "$mode" "$host_subnets" 2>&1)" || rc=$?
+
+    if [[ "$rc" -eq 0 ]]; then
         local new_ip
-        new_ip="$(docker exec "$cid" sh -c "ip -4 -o addr show dev eth0 scope global | awk '{print \$4}' | grep -Ev '^169\.254\.' | head -n1" 2>/dev/null || true)"
-        info "Renewed DHCP lease for container ${cname}: ${new_ip:-acquired}"
+        new_ip="$(docker exec "$cid" sh -c "ip -4 -o addr show dev eth0 scope global | awk '{print \$4}' | grep -Ev '^(169\.254\.|198\.18\.250\.)' | head -n1" 2>/dev/null || true)"
+        if [[ "$out" == *"SKIPPED_VALID_LEASE"* ]]; then
+            info "Container ${cname} already has valid IPv4 lease (${new_ip:-unknown}) in ${target_iface}'s subnet; skipping DHCP flush."
+        else
+            info "Renewed DHCP lease for container ${cname}: ${new_ip:-acquired}"
+        fi
     else
-        warn "Failed to renew DHCP lease inside container ${cname} (ensure dhcpcd-base/dhclient/udhcpc is installed)."
+        warn "Failed to renew DHCP lease inside container ${cname} (rc=${rc}): ${out:-no output}"
+        return 1
     fi
 }
 
 renew_docker_macvlan_containers() {
     local target_iface="$1"
-    local cid cname mac
+    local mode="${2:-always}"
+
+    if command -v docker >/dev/null 2>&1 && ! docker_is_ready; then
+        warn "Docker daemon is not reachable; skipping container DHCP renewal."
+        return 1
+    fi
+
+    local cid cname mac rc=0
     while IFS=$'\t' read -r cid cname mac; do
         [[ -z "$cid" ]] && continue
         if [[ -n "$mac" ]] && table_exists; then
-            add_mac_elements "$mac"
+            add_mac_elements "$mac" || rc=1
         fi
-        renew_container_dhcp "$cid" "$cname"
+        renew_container_dhcp "$cid" "$cname" "$mode" "$target_iface" || rc=1
     done < <(get_docker_macvlan_containers "$target_iface")
+    return "$rc"
 }
 
 add_mac_elements() {
     local mac="$1"
-    local mac_hex
+    local mac_hex err rc=0
     mac_hex="$(mac_to_hex "$mac")"
-    nft add element netdev "$NFT_TABLE" vm_macs "{ ${mac} }" 2>/dev/null || true
-    nft add element netdev "$NFT_TABLE" dhcp_chaddr_to_mac "{ ${mac_hex} : ${mac} }" 2>/dev/null || true
+    if ! err="$(nft add element netdev "$NFT_TABLE" vm_macs "{ ${mac} }" 2>&1)"; then
+        warn "Failed to add MAC ${mac} to netdev ${NFT_TABLE} vm_macs: ${err}"
+        rc=1
+    fi
+    if ! err="$(nft add element netdev "$NFT_TABLE" dhcp_chaddr_to_mac "{ ${mac_hex} : ${mac} }" 2>&1)"; then
+        warn "Failed to add MAC ${mac} (${mac_hex}) to netdev ${NFT_TABLE} dhcp_chaddr_to_mac: ${err}"
+        rc=1
+    fi
+    return "$rc"
 }
 
 del_mac_elements() {
@@ -497,7 +633,7 @@ cmd_setup() {
     local assume_yes=0
     local dry_run=0
     local bounce_vms=0
-    local renew_containers=0
+    local renew_mode="none"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -515,12 +651,18 @@ cmd_setup() {
                 ;;
             --bounce-vms)
                 bounce_vms=1
-                renew_containers=1
                 shift
                 ;;
-            --renew-containers)
-                renew_containers=1
+            --renew-containers|--renew-containers=always)
+                renew_mode="always"
                 shift
+                ;;
+            --renew-containers=if-needed)
+                renew_mode="if-needed"
+                shift
+                ;;
+            --renew-containers=*)
+                die "Invalid value for --renew-containers: ${1#--renew-containers=} (expected 'always' or 'if-needed')."
                 ;;
             -h|--help)
                 usage
@@ -539,6 +681,10 @@ cmd_setup() {
                 ;;
         esac
     done
+
+    if [[ "$bounce_vms" -eq 1 && "$renew_mode" == "none" ]]; then
+        renew_mode="always"
+    fi
 
     preflight_deps setup "$dry_run"
     if [[ "$dry_run" -eq 0 ]]; then
@@ -578,22 +724,24 @@ cmd_setup() {
             local dmac
             while IFS= read -r dmac; do
                 [[ -n "$dmac" ]] && dry_macs+=("$dmac")
-            done < <(get_docker_macvlan_macs "$iface" | sort -u)
+            done < <(get_active_guest_macs "$iface")
             if [[ "${#dry_macs[@]}" -gt 0 ]]; then
-                info "[DRY-RUN] Would ensure ${#dry_macs[@]} active Docker macvlan MAC(s) in ${NFT_TABLE}: ${dry_macs[*]}"
+                info "[DRY-RUN] Would ensure ${#dry_macs[@]} active guest MAC(s) in ${NFT_TABLE}: ${dry_macs[*]}"
             fi
             prune_stale_macs "$iface" 1
-            if [[ "$renew_containers" -eq 1 ]]; then
-                info "[DRY-RUN] Would trigger DHCP renewal on active Docker macvlan containers attached to ${iface}."
+            if [[ "$renew_mode" != "none" ]]; then
+                info "[DRY-RUN] Would trigger DHCP renewal (${renew_mode}) on active Docker macvlan containers attached to ${iface}."
             else
                 info "[DRY-RUN] No table rebuild needed."
             fi
         else
-            sync_docker_macvlan_macs "$iface"
+            local sync_rc=0
+            sync_active_guest_macs "$iface" || sync_rc=$?
             prune_stale_macs "$iface" 0
-            if [[ "$renew_containers" -eq 1 ]]; then
-                renew_docker_macvlan_containers "$iface"
+            if [[ "$renew_mode" != "none" ]]; then
+                renew_docker_macvlan_containers "$iface" "$renew_mode" || sync_rc=1
             fi
+            return "$sync_rc"
         fi
         return 0
     fi
@@ -609,7 +757,9 @@ cmd_setup() {
     done < <(get_docker_macvlan_containers "$iface")
 
     while IFS= read -r mac; do
-        [[ -n "$mac" ]] && active_macs+=("$mac")
+        if [[ "$mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]]; then
+            active_macs+=("$mac")
+        fi
     done < <(get_active_guest_macs "$iface")
 
     if [[ "$existing_table" -eq 1 ]]; then
@@ -619,7 +769,7 @@ cmd_setup() {
         cur_ip="$(extract_table_field "$existing_dump" ip)"
 
         if [[ "${cur_ip:-}" != "$ip_host" || "${cur_iface:-}" != "$iface" ]]; then
-            renew_containers=1
+            renew_mode="always"
         fi
 
         printf '\n[PLAN] Existing table netdev %s differs from target state:\n' "$NFT_TABLE"
@@ -629,9 +779,9 @@ cmd_setup() {
         printf '  - Active guest MACs to keep: %d%s\n' \
             "${#active_macs[@]}" \
             "${active_macs[*]:+ (${active_macs[*]})}"
-        if [[ "$renew_containers" -eq 1 && "${#active_containers[@]}" -gt 0 ]]; then
-            printf '  - Docker macvlan DHCP renewal : %d container(s) (%s)\n' \
-                "${#active_containers[@]}" "${active_containers[*]}"
+        if [[ "$renew_mode" != "none" && "${#active_containers[@]}" -gt 0 ]]; then
+            printf '  - Docker macvlan DHCP renewal : %d container(s) (%s) [mode=%s]\n' \
+                "${#active_containers[@]}" "${active_containers[*]}" "$renew_mode"
         fi
         if [[ "$bounce_vms" -eq 1 ]]; then
             printf '  - QEMU/libvirt VM links       : will be bounced after rebuild\n'
@@ -654,13 +804,24 @@ cmd_setup() {
             printf '  - Discovered active guest MACs: %d%s\n' \
                 "${#active_macs[@]}" \
                 "${active_macs[*]:+ (${active_macs[*]})}"
-            if [[ "$renew_containers" -eq 1 && "${#active_containers[@]}" -gt 0 ]]; then
-                printf '  - Docker macvlan DHCP renewal : %d container(s) (%s)\n' \
-                    "${#active_containers[@]}" "${active_containers[*]}"
+            if [[ "$renew_mode" != "none" && "${#active_containers[@]}" -gt 0 ]]; then
+                printf '  - Docker macvlan DHCP renewal : %d container(s) (%s) [mode=%s]\n' \
+                    "${#active_containers[@]}" "${active_containers[*]}" "$renew_mode"
             fi
             info "[DRY-RUN] No changes applied."
             return 0
         fi
+    fi
+
+    local vm_macs_elems="" dhcp_map_elems="" mac_hex mac_csv="" chaddr_csv=""
+    if [[ "${#active_macs[@]}" -gt 0 ]]; then
+        for mac in "${active_macs[@]}"; do
+            mac_hex="$(mac_to_hex "$mac")"
+            mac_csv+="${mac_csv:+, }${mac}"
+            chaddr_csv+="${chaddr_csv:+, }${mac_hex} : ${mac}"
+        done
+        vm_macs_elems="        elements = { ${mac_csv} }"
+        dhcp_map_elems="        elements = { ${chaddr_csv} }"
     fi
 
     nft -f - <<EOF
@@ -673,10 +834,12 @@ delete table netdev ${NFT_TABLE}
 table netdev ${NFT_TABLE} {
     set vm_macs {
         type ether_addr
+${vm_macs_elems}
     }
 
     map dhcp_chaddr_to_mac {
         typeof @th,288,48 : ether daddr
+${dhcp_map_elems}
     }
 
     map ip_to_mac {
@@ -716,10 +879,6 @@ table netdev ${NFT_TABLE} {
 }
 EOF
 
-    for mac in "${active_macs[@]}"; do
-        add_mac_elements "$mac"
-    done
-
     if [[ "$bounce_vms" -eq 1 ]]; then
         local vm vm_mac
         while IFS=$'\t' read -r vm vm_mac; do
@@ -731,12 +890,14 @@ EOF
         done < <(get_libvirt_vm_interfaces "$iface")
     fi
 
-    if [[ "$renew_containers" -eq 1 ]]; then
-        renew_docker_macvlan_containers "$iface"
+    local post_rc=0
+    if [[ "$renew_mode" != "none" ]]; then
+        renew_docker_macvlan_containers "$iface" "$renew_mode" || post_rc=1
     fi
 
-    printf '[+] Configured nftables table netdev %s on %s (%s / %s).\n' \
-        "$NFT_TABLE" "$iface" "$ip_host" "$mac_host"
+    printf '[+] Configured nftables table netdev %s on %s (%s / %s) with %d active MAC(s).\n' \
+        "$NFT_TABLE" "$iface" "$ip_host" "$mac_host" "${#active_macs[@]}"
+    return "$post_rc"
 }
 
 cmd_prune_macs() {
@@ -971,6 +1132,7 @@ cmd_install_nm_dispatcher() {
 set -euo pipefail
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME="\${HOME:-/root}"
 
 IFACE="\${1:-}"
 ACTION="\${2:-}"
@@ -978,27 +1140,62 @@ TARGET_IFACE="${target_iface}"
 BRIDGE_SCRIPT="${INSTALLED_BIN}"
 QEMU_DISPATCHER="${LEGACY_QEMU_DISPATCHER}"
 
+log_nm() {
+    local level="\$1"
+    shift
+    if command -v logger >/dev/null 2>&1; then
+        logger -t kalighost-wifi-bridge -p "user.\${level}" -- "\$*" || true
+    else
+        printf '[kalighost-wifi-bridge][%s] %s\n' "\$level" "\$*" >&2
+    fi
+}
+
 if [[ "\$IFACE" != "\$TARGET_IFACE" ]]; then
     exit 0
 fi
 
 if [[ ! -x "\$BRIDGE_SCRIPT" ]]; then
-    exit 0
+    log_nm err "Bridge script not executable: \${BRIDGE_SCRIPT} (action=\${ACTION}, iface=\${IFACE})"
+    exit 1
 fi
 
+run_bridge() {
+    local out="" rc=0
+    out="\$("\$BRIDGE_SCRIPT" "\$@" 2>&1)" || rc=\$?
+    if [[ "\$rc" -ne 0 ]]; then
+        log_nm err "Command failed (rc=\${rc}, action=\${ACTION}, iface=\${IFACE}): \${BRIDGE_SCRIPT} \$* | \${out}"
+        return "\$rc"
+    fi
+    if [[ -n "\$out" ]]; then
+        log_nm info "action=\${ACTION} iface=\${IFACE}: \$(printf '%s' "\$out" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g')"
+    fi
+    return 0
+}
+
 case "\$ACTION" in
-    up|dhcp4-change)
+    up|dhcp4-change|reapply)
+        ip_host="\$(ip -4 -o addr show dev "\$IFACE" scope global 2>/dev/null | awk '{print \$4}' | cut -d/ -f1 | head -n1 || true)"
+        if [[ -z "\$ip_host" ]]; then
+            log_nm info "action=\${ACTION} iface=\${IFACE}: no global IPv4 address yet; deferring until dhcp4-change."
+            exit 0
+        fi
+
+        renew_flag="--renew-containers=always"
+        if [[ "\$ACTION" == "dhcp4-change" ]]; then
+            renew_flag="--renew-containers=if-needed"
+        fi
+
         if [[ -x "\$QEMU_DISPATCHER" ]]; then
             # 99-qemu-wifi-bridge already rebuilt wifi_bridge and bounced QEMU VMs;
-            # reuse the table, sync/prune MACs, and renew container DHCP.
-            "\$BRIDGE_SCRIPT" setup "\$IFACE" --yes --renew-containers || true
+            # reuse the table, sync/prune MACs, and renew container DHCP as needed.
+            run_bridge setup "\$IFACE" --yes "\$renew_flag"
         else
-            "\$BRIDGE_SCRIPT" setup "\$IFACE" --yes --bounce-vms --renew-containers || true
+            run_bridge setup "\$IFACE" --yes --bounce-vms "\$renew_flag"
         fi
         ;;
     down)
         if [[ ! -x "\$QEMU_DISPATCHER" ]]; then
-            "\$BRIDGE_SCRIPT" teardown --force || true
+            run_bridge teardown --force
         fi
         ;;
     *)
