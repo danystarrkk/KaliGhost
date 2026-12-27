@@ -1500,10 +1500,11 @@ ensure_container_running_interactive() {
         exit 0
     fi
 
+    local start_target="${KALIGHOST_PROFILE:-$PENTEST_CONTAINER}"
     if [[ -x "$INSTALLED_CLI" ]]; then
-        "$INSTALLED_CLI" start --target "$PENTEST_CONTAINER"
+        "$INSTALLED_CLI" start --target "$start_target"
     elif [[ -x "${SCRIPT_DIR}/../kalighost.sh" ]]; then
-        "${SCRIPT_DIR}/../kalighost.sh" start --target "$PENTEST_CONTAINER"
+        "${SCRIPT_DIR}/../kalighost.sh" start --target "$start_target"
     elif [[ -r "${SCRIPT_DIR}/pentest.sh" ]]; then
         # shellcheck disable=SC1091
         _KALIGHOST_INTERNAL_RUNTIME=1 source "${SCRIPT_DIR}/pentest.sh"

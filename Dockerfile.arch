@@ -16,7 +16,7 @@ RUN set -eux; \
     sed -i '/^NoExtract/d' /etc/pacman.conf; \
     rm -f /etc/pacman.d/noextract.conf; \
     sed -i '/^#\[multilib\]/{s/^#//;n;s/^#//;}' /etc/pacman.conf; \
-    sed -i -E 's/(^OPTIONS=\([^)]*)\bdebug\b/\1!debug/' /etc/makepkg.conf; \
+    sed -i -E 's/(^OPTIONS=\([^)]*[[:space:]])debug\b/\1!debug/' /etc/makepkg.conf; \
     pacman-key --init; \
     pacman-key --populate archlinux; \
     pacman -Syu --noconfirm --needed archlinux-keyring; \

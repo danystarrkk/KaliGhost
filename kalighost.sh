@@ -616,6 +616,64 @@ _load_profile_file_vars() {
     done < "$cfg"
 }
 
+_legacy_flat_profile_name() {
+    [[ -r "$CONFIG_FILE" ]] || return 1
+    local cname=""
+    if cname="$(_read_env_key "$CONFIG_FILE" PENTEST_CONTAINER)" && [[ -n "$cname" ]]; then
+        normalize_target_alias "$cname"
+        return 0
+    fi
+    # Fallback: legacy file with profile keys (e.g. PENTEST_USER/WORKSPACE_DIR) but no PENTEST_CONTAINER
+    if _read_env_key "$CONFIG_FILE" PENTEST_USER >/dev/null 2>&1 \
+       || _read_env_key "$CONFIG_FILE" PENTEST_IMAGE >/dev/null 2>&1 \
+       || _read_env_key "$CONFIG_FILE" WORKSPACE_DIR >/dev/null 2>&1; then
+        printf 'kalighost\n'
+        return 0
+    fi
+    return 1
+}
+
+_migrate_legacy_flat_profile_if_needed() {
+    local saving_profile="$1"
+    local legacy_p=""
+    legacy_p="$(_legacy_flat_profile_name)" || return 0
+    [[ "$legacy_p" == "$saving_profile" ]] && return 0
+
+    local legacy_file
+    legacy_file="$(profile_file_for "$legacy_p")"
+    [[ -f "$legacy_file" ]] && return 0
+
+    local l_distro l_aur l_user l_shell l_cont l_host l_img l_ws
+    l_distro="$(_read_env_key "$CONFIG_FILE" BASE_DISTRO 2>/dev/null || printf 'kali')"
+    l_aur="$(_read_env_key "$CONFIG_FILE" AUR_HELPER 2>/dev/null || printf 'none')"
+    l_user="$(_read_env_key "$CONFIG_FILE" PENTEST_USER 2>/dev/null || printf 'user')"
+    l_shell="$(_read_env_key "$CONFIG_FILE" USER_SHELL 2>/dev/null || printf '/bin/zsh')"
+    l_cont="$(_read_env_key "$CONFIG_FILE" PENTEST_CONTAINER 2>/dev/null || printf '%s' "$legacy_p")"
+    l_host="$(_read_env_key "$CONFIG_FILE" PENTEST_HOSTNAME 2>/dev/null || printf '%s' "$l_cont")"
+    l_img="$(_read_env_key "$CONFIG_FILE" PENTEST_IMAGE 2>/dev/null || printf '%s' "$legacy_p")"
+    l_ws="$(_read_env_key "$CONFIG_FILE" WORKSPACE_DIR 2>/dev/null || true)"
+
+    mkdir -p "$PROFILES_DIR"
+    chmod 0700 "$PROFILES_DIR"
+    (
+        umask 077
+        cat > "$legacy_file" <<EOF
+# KaliGhost profile '${legacy_p}' (migrated from legacy ${CONFIG_FILE})
+# Passwords are NEVER stored in this file.
+BASE_DISTRO="${l_distro}"
+AUR_HELPER="${l_aur}"
+PENTEST_USER="${l_user}"
+USER_SHELL="${l_shell}"
+PENTEST_CONTAINER="${l_cont}"
+PENTEST_HOSTNAME="${l_host}"
+PENTEST_IMAGE="${l_img}"
+WORKSPACE_DIR="${l_ws}"
+EOF
+    )
+    chmod 0600 "$legacy_file"
+    tag_ok "Migrated legacy profile '${legacy_p}' to ${legacy_file} (0600)"
+}
+
 load_profile_config() {
     local profile
     profile="$(normalize_target_alias "${1:-kalighost}")"
@@ -631,9 +689,12 @@ load_profile_config() {
     PENTEST_IMAGE=""
     WORKSPACE_DIR=""
 
+    local legacy_p=""
+    legacy_p="$(_legacy_flat_profile_name 2>/dev/null || true)"
+
     if [[ -r "$ACTIVE_PROFILE_FILE" ]]; then
         _load_profile_file_vars "$ACTIVE_PROFILE_FILE"
-    elif [[ "$profile" == "kalighost" && -r "$CONFIG_FILE" ]]; then
+    elif [[ -n "$legacy_p" && "$legacy_p" == "$profile" && -r "$CONFIG_FILE" ]]; then
         # Backward compatibility: inherit legacy flat ~/.config/kalighost/env
         _load_profile_file_vars "$CONFIG_FILE"
     fi
@@ -756,13 +817,14 @@ discover_managed_profiles() {
 discover_existing_profiles() {
     command -v docker >/dev/null 2>&1 || return 0
     docker info >/dev/null 2>&1 || return 0
-    local p cname
+    local p cname legacy_p=""
+    legacy_p="$(_legacy_flat_profile_name 2>/dev/null || true)"
     while IFS= read -r p; do
         [[ -n "$p" ]] || continue
         cname=""
         if [[ -r "$(profile_file_for "$p")" ]]; then
             cname="$(_read_env_key "$(profile_file_for "$p")" PENTEST_CONTAINER 2>/dev/null || true)"
-        elif [[ "$p" == "kalighost" && -r "$CONFIG_FILE" ]]; then
+        elif [[ -n "$legacy_p" && "$legacy_p" == "$p" && -r "$CONFIG_FILE" ]]; then
             cname="$(_read_env_key "$CONFIG_FILE" PENTEST_CONTAINER 2>/dev/null || true)"
         fi
         cname="${cname:-$p}"
@@ -774,10 +836,11 @@ discover_existing_profiles() {
 
 profile_container_name() {
     local p="$1"
-    local cname=""
+    local cname="" legacy_p=""
+    legacy_p="$(_legacy_flat_profile_name 2>/dev/null || true)"
     if [[ -r "$(profile_file_for "$p")" ]]; then
         cname="$(_read_env_key "$(profile_file_for "$p")" PENTEST_CONTAINER 2>/dev/null || true)"
-    elif [[ "$p" == "kalighost" && -r "$CONFIG_FILE" ]]; then
+    elif [[ -n "$legacy_p" && "$legacy_p" == "$p" && -r "$CONFIG_FILE" ]]; then
         cname="$(_read_env_key "$CONFIG_FILE" PENTEST_CONTAINER 2>/dev/null || true)"
     fi
     printf '%s\n' "${cname:-$p}"
@@ -876,6 +939,9 @@ resolve_targets() {
     fi
 
     if [[ "$TARGET_ALL" -eq 1 ]]; then
+        if [[ "$mode" == "single_existing" ]]; then
+            die "--all is not supported for '${SUBCMD}'. Specify --target <kalighost|ghostrider>."
+        fi
         if (( ${#candidates[@]} == 0 )); then
             if [[ "$mode" == "multi_uninstall" ]]; then
                 return 0
@@ -945,6 +1011,9 @@ save_config() {
     mkdir -p "$CONFIG_DIR" "$PROFILES_DIR"
     chmod 0700 "$CONFIG_DIR" "$PROFILES_DIR"
 
+    local profile_name="${ACTIVE_PROFILE:-$(normalize_target_alias "$PENTEST_CONTAINER")}"
+    _migrate_legacy_flat_profile_if_needed "$profile_name"
+
     local global_rendered
     global_rendered="$(cat <<EOF
 # KaliGhost global host configuration (managed by kalighost.sh)
@@ -967,7 +1036,6 @@ EOF
         tag_ok "Saved global configuration to ${CONFIG_FILE} (0600)"
     fi
 
-    local profile_name="${ACTIVE_PROFILE:-$(normalize_target_alias "$PENTEST_CONTAINER")}"
     local profile_file
     profile_file="$(profile_file_for "$profile_name")"
     ACTIVE_PROFILE="$profile_name"
@@ -2050,6 +2118,7 @@ dispatcher_installed_iface() {
 }
 
 cmd_setup() {
+    _extract_positional_target
     render_screen "Step 1/4 · Preflight & Network Interface"
     preflight_gatekeeper
     select_parent_interface
@@ -2063,6 +2132,19 @@ cmd_setup() {
     fi
     select_setup_profile
     run_wizard
+
+    # Always detect OCI distro / AUR label mismatches (including --yes and --dry-run)
+    if [[ "$REBUILD_IMAGE" -eq 0 ]] && docker image inspect "$PENTEST_IMAGE" >/dev/null 2>&1; then
+        local chk_distro chk_aur
+        chk_distro="$(docker image inspect -f '{{index .Config.Labels "org.kalighost.distro"}}' "$PENTEST_IMAGE" 2>/dev/null || true)"
+        chk_aur="$(docker image inspect -f '{{index .Config.Labels "org.kalighost.aur_helper"}}' "$PENTEST_IMAGE" 2>/dev/null || true)"
+        [[ -z "$chk_distro" ]] && chk_distro="kali"
+        [[ -z "$chk_aur" ]] && chk_aur="none"
+        if [[ "$chk_distro" != "$BASE_DISTRO" ]] || [[ "$BASE_DISTRO" == "arch" && "$chk_aur" != "$AUR_HELPER" ]]; then
+            tag_warn "Existing image '${PENTEST_IMAGE}' (${chk_distro}/${chk_aur}) differs from requested (${BASE_DISTRO}/${AUR_HELPER}); scheduling rebuild."
+            REBUILD_IMAGE=1
+        fi
+    fi
 
     local need_recreate_net=0
     local need_recreate_container=0
@@ -2513,6 +2595,7 @@ cmd_usb() {
         managed_csv="$(IFS=,; printf '%s' "${all_managed[*]}")"
     fi
 
+    KALIGHOST_PROFILE="$ACTIVE_PROFILE" \
     KALIGHOST_PROFILE_FILE="$ACTIVE_PROFILE_FILE" \
     KALIGHOST_MANAGED_CONTAINERS="$managed_csv" \
     PENTEST_USER="$PENTEST_USER" \

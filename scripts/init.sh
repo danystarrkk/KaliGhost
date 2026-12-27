@@ -20,6 +20,7 @@ _CLI_PARENT_IFACE="${PARENT_IFACE:-}"
 
 _load_kalighost_env_file() {
     local cfg="$1"
+    local global_only="${2:-0}"
     [[ -r "$cfg" ]] || return 0
     local line key val
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -32,16 +33,16 @@ _load_kalighost_env_file() {
         val="${val#\'}"
         val="${val%\'}"
         case "$key" in
-            BASE_DISTRO)       if [[ -z "$_CLI_BASE_DISTRO" && -z "${BASE_DISTRO:-}" ]]; then BASE_DISTRO="$val"; fi ;;
-            AUR_HELPER)        if [[ -z "$_CLI_AUR_HELPER" && -z "${AUR_HELPER:-}" ]]; then AUR_HELPER="$val"; fi ;;
-            PENTEST_USER)      if [[ -z "$_CLI_PENTEST_USER" && -z "${PENTEST_USER:-}" ]]; then PENTEST_USER="$val"; fi ;;
-            USER_SHELL)        if [[ -z "$_CLI_USER_SHELL" && -z "${USER_SHELL:-}" ]]; then USER_SHELL="$val"; fi ;;
-            PENTEST_CONTAINER) if [[ -z "$_CLI_PENTEST_CONTAINER" && -z "${PENTEST_CONTAINER:-}" ]]; then PENTEST_CONTAINER="$val"; fi ;;
-            PENTEST_HOSTNAME)  if [[ -z "$_CLI_PENTEST_HOSTNAME" && -z "${PENTEST_HOSTNAME:-}" ]]; then PENTEST_HOSTNAME="$val"; fi ;;
             PENTEST_NETWORK)   if [[ -z "$_CLI_PENTEST_NETWORK" && -z "${PENTEST_NETWORK:-}" ]]; then PENTEST_NETWORK="$val"; fi ;;
-            PENTEST_IMAGE)     if [[ -z "$_CLI_PENTEST_IMAGE" && -z "${PENTEST_IMAGE:-}" ]]; then PENTEST_IMAGE="$val"; fi ;;
-            WORKSPACE_DIR)     if [[ "$_CLI_WORKSPACE_DIR_SET" -eq 0 && -z "${WORKSPACE_DIR+x}" ]]; then WORKSPACE_DIR="$val"; fi ;;
             PARENT_IFACE)      if [[ -z "$_CLI_PARENT_IFACE" && -z "${PARENT_IFACE:-}" ]]; then PARENT_IFACE="$val"; fi ;;
+            BASE_DISTRO)       if [[ "$global_only" -eq 0 && -z "$_CLI_BASE_DISTRO" && -z "${BASE_DISTRO:-}" ]]; then BASE_DISTRO="$val"; fi ;;
+            AUR_HELPER)        if [[ "$global_only" -eq 0 && -z "$_CLI_AUR_HELPER" && -z "${AUR_HELPER:-}" ]]; then AUR_HELPER="$val"; fi ;;
+            PENTEST_USER)      if [[ "$global_only" -eq 0 && -z "$_CLI_PENTEST_USER" && -z "${PENTEST_USER:-}" ]]; then PENTEST_USER="$val"; fi ;;
+            USER_SHELL)        if [[ "$global_only" -eq 0 && -z "$_CLI_USER_SHELL" && -z "${USER_SHELL:-}" ]]; then USER_SHELL="$val"; fi ;;
+            PENTEST_CONTAINER) if [[ "$global_only" -eq 0 && -z "$_CLI_PENTEST_CONTAINER" && -z "${PENTEST_CONTAINER:-}" ]]; then PENTEST_CONTAINER="$val"; fi ;;
+            PENTEST_HOSTNAME)  if [[ "$global_only" -eq 0 && -z "$_CLI_PENTEST_HOSTNAME" && -z "${PENTEST_HOSTNAME:-}" ]]; then PENTEST_HOSTNAME="$val"; fi ;;
+            PENTEST_IMAGE)     if [[ "$global_only" -eq 0 && -z "$_CLI_PENTEST_IMAGE" && -z "${PENTEST_IMAGE:-}" ]]; then PENTEST_IMAGE="$val"; fi ;;
+            WORKSPACE_DIR)     if [[ "$global_only" -eq 0 && "$_CLI_WORKSPACE_DIR_SET" -eq 0 && -z "${WORKSPACE_DIR+x}" ]]; then WORKSPACE_DIR="$val"; fi ;;
         esac
     done < "$cfg"
 }
@@ -50,16 +51,30 @@ _load_kalighost_env() {
     local cfg_dir="${KALIGHOST_CONFIG_DIR:-${HOME}/.config/kalighost}"
     local global_cfg="${KALIGHOST_CONFIG_FILE:-${cfg_dir}/env}"
     local profile_cfg="${KALIGHOST_PROFILE_FILE:-}"
-    if [[ -z "$profile_cfg" && -n "${_CLI_KALIGHOST_PROFILE}" ]]; then
-        profile_cfg="${cfg_dir}/profiles/${_CLI_KALIGHOST_PROFILE}.env"
-    fi
-    if [[ -n "$profile_cfg" ]]; then
-        _load_kalighost_env_file "$profile_cfg"
-    fi
-    _load_kalighost_env_file "$global_cfg"
-}
+    local eff_distro="${_CLI_BASE_DISTRO:-${BASE_DISTRO:-}}"
 
-_load_kalighost_env
+    if [[ -z "$profile_cfg" ]]; then
+        if [[ -n "${_CLI_KALIGHOST_PROFILE}" ]]; then
+            profile_cfg="${cfg_dir}/profiles/${_CLI_KALIGHOST_PROFILE}.env"
+        elif [[ "$eff_distro" == "arch" ]]; then
+            profile_cfg="${cfg_dir}/profiles/ghostrider.env"
+        elif [[ -r "${cfg_dir}/profiles/kalighost.env" ]]; then
+            profile_cfg="${cfg_dir}/profiles/kalighost.env"
+        fi
+    fi
+
+    if [[ -n "$profile_cfg" ]]; then
+        _load_kalighost_env_file "$profile_cfg" 0
+    fi
+
+    # When targeting Arch explicitly without a legacy Arch flat file, only load global
+    # network/interface keys from $global_cfg so legacy Kali flat keys cannot hijack ghostrider.
+    if [[ "$eff_distro" == "arch" ]]; then
+        _load_kalighost_env_file "$global_cfg" 1
+    else
+        _load_kalighost_env_file "$global_cfg" 0
+    fi
+}
 
 _normalize_profile_defaults() {
     BASE_DISTRO="${BASE_DISTRO:-kali}"
@@ -694,6 +709,7 @@ parse_args() {
 
 main() {
     parse_args "$@"
+    _load_kalighost_env
     _normalize_profile_defaults
     preflight_deps
     detect_network_params
