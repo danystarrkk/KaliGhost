@@ -4,7 +4,7 @@
 
 # KaliGhost
 
-**Entorno de pentesting sobre Docker (`kali-rolling`) con red L2 `macvlan` sobre Wi-Fi (`nftables`), DHCP dinámico del router, VPN aislada, passthrough interactivo de hardware y terminal gráfica Kitty.**
+**Entorno de pentesting sobre Docker con soporte dual para Kali Linux (`kalighost`) y Arch Linux + BlackArch (`ghostrider`), red L2 `macvlan` sobre Wi-Fi (`nftables`), DHCP dinámico del router, VPN aislada, passthrough interactivo de hardware y terminal gráfica Kitty.**
 
 ![Linux](https://img.shields.io/badge/OS-Linux-1F2937?style=flat-square&logo=linux&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-macvlan-2496ED?style=flat-square&logo=docker&logoColor=white)
@@ -20,10 +20,11 @@
 ## Características principales
 
 - **Soporte multi-distro automático:** detecta la familia desde `/etc/os-release` (`ID` / `ID_LIKE`, con fallback por gestor) para **Fedora/RHEL** (`dnf`, con `xhost`), **Debian/Ubuntu/Mint/Pop!_OS/Kali** (`apt-get`) y **Arch/Manjaro/EndeavourOS/CachyOS/Garuda** (`pacman`).
-- **Imagen `kali-rolling` minimalista con GUI acelerada:** incluye el runtime OpenGL/GLX/EGL (`libgl1`, `libglx0`, `libegl1`, `libgl1-mesa-dri`, `libglx-mesa0`) requerido por Kitty, acceso GPU por GID (`/dev/dri`) y manejo condicional de SELinux (`--security-opt label=disable` únicamente cuando `getenforce` existe y está activo).
-- **Red L2 real sobre Wi-Fi (`macvlan` + `nftables`):** supera la limitación 802.11 de 3 direcciones mediante MAC-NAT de Capa 2 en `table netdev wifi_bridge`, obtiene IPv4 dinámica por DHCP del router (`--ipam-driver=null`), soporta roaming automático (`kalighost-dhcp-watch` + dispatcher `99-zz-kalighost-wifi-bridge`) y convive con puentes Wi-Fi existentes en el host que compartan la misma tabla `nftables` (por ejemplo, setups QEMU/KVM con `99-qemu-wifi-bridge`) sin modificarlos.
-- **Passthrough interactivo y fail-closed (`pentest-usb` / `kalighost usb`):** mueve adaptadores Wi-Fi USB secundarios (`phyX`) al network namespace del contenedor (`iw phy set netns` / devolución con `nsenter`) y expone en caliente seriales Arduino/ESP32 (`/dev/ttyUSB*`, `/dev/ttyACM*`) y Bluetooth/USB (`/dev/bus/usb/*/*`), excluyendo estrictamente la interfaz padre Wi-Fi y cualquier disco del host.
-- **Runtime persistente desacoplado del repositorio:** instala el CLI en `~/.local/bin/kalighost`, los scripts en `~/.local/share/kalighost/` y la configuración no sensible en `~/.config/kalighost/env` (`0700`/`0600`), integrando `bash`, `zsh`, `fish`, `dash` y `ksh`.
+- **Soporte dual de contenedores (`kalighost` y `ghostrider`):** bajo el mismo CLI `kalighost` puedes instalar **Kali Linux** (`kalighost`), **Arch Linux + BlackArch** (`ghostrider`, con helper AUR a elección: `yay`, `paru` o `none`), o **ambos en paralelo** compartiendo la red `kalighost-macvlan` y `table netdev wifi_bridge`. Si solo existe uno, los comandos lo eligen automáticamente; si coexisten ambos, muestran un selector interactivo (o aceptan `--target` / `--all` / argumento posicional).
+- **Imágenes base listas para GUI acelerada:** `Dockerfile` (`kali-rolling`) y `Dockerfile.arch` (`archlinux:base-devel` con Pacman `DisableSandbox`, `[multilib]`, repositorios BlackArch sincronizados, `wheel` + `sudo`, `en_US.UTF-8`, `man-pages`, `pipx`/`venv` para PEP 668, y `--ulimit nofile=1024:524288` para `fakeroot`/`makepkg`). Ambas incluyen runtime OpenGL/Mesa para Kitty, `dbus-run-session`, acceso GPU por GID (`/dev/dri`) y manejo condicional de SELinux.
+- **Red L2 real sobre Wi-Fi (`macvlan` + `nftables`):** supera la limitación 802.11 de 3 direcciones mediante MAC-NAT de Capa 2 en `table netdev wifi_bridge`, obtiene IPv4 dinámica por DHCP del router (`--ipam-driver=null`), soporta múltiples contenedores simultáneos con roaming automático (`kalighost-dhcp-watch` + dispatcher `99-zz-kalighost-wifi-bridge`) y convive con puentes Wi-Fi existentes en el host (por ejemplo, setups QEMU/KVM con `99-qemu-wifi-bridge`) sin modificarlos.
+- **Passthrough interactivo, fail-closed y consciente de contenedores hermanos (`pentest-usb` / `kalighost usb`):** mueve adaptadores Wi-Fi USB secundarios (`phyX`) al network namespace del contenedor seleccionado (`iw phy set netns` / devolución con `nsenter`) y expone en caliente seriales Arduino/ESP32 (`/dev/ttyUSB*`, `/dev/ttyACM*`, con soporte para grupos `dialout` y `uucp` en Arch) y Bluetooth/USB (`/dev/bus/usb/*/*`), excluyendo la interfaz padre Wi-Fi, cualquier disco del host y dispositivos ya asignados al contenedor hermano.
+- **Runtime persistente desacoplado del repositorio:** instala el CLI en `~/.local/bin/kalighost`, los scripts y ambos Dockerfiles en `~/.local/share/kalighost/`, la configuración global de red en `~/.config/kalighost/env` y cada perfil en `~/.config/kalighost/profiles/<perfil>.env` (`0700`/`0600`), integrando `bash`, `zsh`, `fish`, `dash` y `ksh` sin contaminar variables de entorno del shell.
 - **Salida minimalista por defecto:** `pentest` muestra únicamente `[+] Desplegando terminal...` y `[+] Terminal lista.` (con errores siempre visibles en `stderr` y flag `-v`/`--verbose` para diagnóstico completo).
 
 ---
@@ -49,38 +50,60 @@ git clone https://github.com/danystarrkk/KaliGhost
 cd KaliGhost
 chmod +x kalighost.sh
 
-# Opcional: previsualizar diagnóstico, distro y plan sin aplicar cambios
+# Opcional: previsualizar diagnóstico y plan para Kali o Arch sin aplicar cambios
 ./kalighost.sh setup --dry-run
+./kalighost.sh setup --target ghostrider --aur-helper yay --dry-run
 
-# Instalación interactiva (preflight, interfaz padre, build, password vía chpasswd e integración de shell)
+# Instalación interactiva (preflight, interfaz padre, distro Kali/Arch, AUR, build, password vía chpasswd e integración de shell)
 ./kalighost.sh setup
 ```
 
 Durante `setup`, KaliGhost:
-1. Instala `~/.local/bin/kalighost` y sincroniza los helpers y `Dockerfile` en `~/.local/share/kalighost/`.
-2. Guarda las preferencias no sensibles en `~/.config/kalighost/env` (la contraseña se aplica directo con `chpasswd` y **nunca** se persiste).
-3. Permite integrar `pentest`, `pentest-usb`, `pentest-renew` y `pentest-stop` en `zsh`, `bash`, `fish`, `dash` o `ksh`.
+1. Instala `~/.local/bin/kalighost` y sincroniza los helpers, `Dockerfile` y `Dockerfile.arch` en `~/.local/share/kalighost/`.
+2. Permite elegir la distribución base: **Kali Linux** (`kalighost`) o **Arch Linux + BlackArch** (`ghostrider`, eligiendo `yay`, `paru` o `none` para AUR). Puedes ejecutar `kalighost setup` de nuevo en cualquier momento para añadir el segundo contenedor.
+3. Guarda la red compartida en `~/.config/kalighost/env` y cada perfil en `~/.config/kalighost/profiles/<perfil>.env` (la contraseña se aplica directo con `chpasswd` y **nunca** se persiste).
+4. Permite integrar `pentest`, `pentest-usb`, `pentest-renew`, `pentest-status` y `pentest-stop` en `zsh`, `bash`, `fish`, `dash` o `ksh`.
 
 ---
 
-## Uso diario
+## Uso diario y coexistencia (`kalighost` + `ghostrider`)
 
-Una vez instalado `~/.local/bin/kalighost` (y recargada tu shell), puedes operar desde cualquier directorio:
+Una vez instalado `~/.local/bin/kalighost` (y recargada tu shell), los comandos se adaptan dinámicamente:
+- **1 contenedor instalado:** se selecciona automáticamente sin preguntar.
+- **2 contenedores instalados:** muestra un menú interactivo (o puedes pasar el objetivo directo: `pentest ghostrider`, `pentest kali`, `--target arch`, `--all`).
 
 | Comando | Descripción |
 | --- | --- |
-| `pentest` / `kalighost start` | Arranca el contenedor, asegura `wifi_bridge`, obtiene/preserva DHCP y abre Kitty (salida minimalista). |
+| `pentest [objetivo]` / `kalighost start` | Arranca el contenedor, asegura `wifi_bridge`, obtiene/preserva DHCP y abre Kitty con título propio (`kalighost` o `ghostrider`). |
 | `pentest -v` / `pentest --verbose` | Igual que `pentest`, mostrando todos los logs de diagnóstico (`wlo1`, `wifi_bridge`, `dhcpcd`, IP, MAC, `DISPLAY`). |
 | `pentest --renew-dhcp` | Fuerza la renovación del lease DHCP al abrir una nueva ventana de Kitty. |
-| `pentest-usb` / `kalighost usb` | Selector interactivo multi-selección para pasar o devolver Wi-Fi USB (`phyX`), seriales Arduino/ESP32 y Bluetooth/USB. |
-| `kalighost usb --list` / `--detach` | Lista en solo lectura dispositivos detectados/protegidos o abre directamente el selector para devolver dispositivos al host. |
-| `kalighost restart` | Detiene limpiamente el watcher y el contenedor, y los vuelve a iniciar (`-v`/`--verbose` soportado). |
-| `pentest-stop` / `kalighost stop` | Detiene el watcher DHCP y el contenedor, removiendo únicamente su MAC de `wifi_bridge`. |
-| `pentest-renew` / `kalighost renew` | Renueva el lease DHCP en `eth0` dentro del contenedor activo sin abrir otra ventana de Kitty. |
-| `kalighost status` | Panel de diagnóstico: distro, instalación, contenedor, IP DHCP, VPN (`tun0`), watcher, `nftables` y dispatchers. |
+| `pentest-usb` / `kalighost usb` | Selector interactivo para pasar o devolver Wi-Fi USB (`phyX`), seriales Arduino/ESP32 y Bluetooth/USB, bloqueando doble-attach entre contenedores hermanos. |
+| `kalighost usb --list` / `--detach` | Lista dispositivos detectados/protegidos y adjuntos en ambos contenedores, o devuelve dispositivos al host. |
+| `kalighost restart [objetivo\|--all]` | Detiene y reinicia el contenedor seleccionado (o ambos con `--all`). |
+| `pentest-stop [objetivo\|--all]` / `kalighost stop` | Detiene el watcher DHCP y el contenedor, removiendo únicamente su MAC de `wifi_bridge` y preservando `xhost` si el contenedor hermano sigue activo. |
+| `pentest-renew [objetivo\|--all]` / `kalighost renew` | Renueva el lease DHCP en `eth0` sin abrir otra ventana de Kitty (soporta `--dry-run`). |
+| `kalighost status [objetivo]` | Panel de diagnóstico unificado: host, todos los contenedores instalados (distro, IP, MAC, VPN `tun0`, watcher), `nftables` y dispatchers. |
 | `kalighost prune-macs` | Poda MACs huérfanas de `table netdev wifi_bridge` verificando contenedores Docker y VMs QEMU activas. |
-| `kalighost uninstall` | Detiene y elimina el contenedor y la red `macvlan` preservando la tabla compartida `wifi_bridge` si otros puentes Wi-Fi del host la utilizan. |
-| `--dry-run` / `-y` / `--no-color` | Flags globales para previsualizar planes sin cambios, aceptar defaults o desactivar colores ANSI. |
+| `kalighost uninstall [objetivo\|--all]` | Desinstalación selectiva (conserva la red `kalighost-macvlan` y configuración global si el otro contenedor sigue instalado) o completa. |
+| `-t/--target` / `--all` / `--aur-helper` / `--dry-run` / `-y` / `--no-color` | Flags globales de selección de perfil, modo preview y automatización. |
+
+---
+
+## Perfil Arch Linux + BlackArch (`ghostrider`)
+
+`Dockerfile.arch` parte de `docker.io/library/archlinux:base-devel` e incluye una base estable pensada para pentesting en contenedores:
+- **Sistema endurecido para Docker:** Pacman 7.0+ con `DisableSandbox`, repositorio `[multilib]`, `NoExtract` removido para conservar páginas `man` y locales (`en_US.UTF-8`), `!debug` en `/etc/makepkg.conf`, grupo `wheel` con `sudo` protegido por contraseña (la regla temporal de build AUR se borra dentro de la misma capa `RUN`) y `--ulimit nofile=1024:524288` para evitar bloqueos de `fakeroot`.
+- **Stack base incluido:** herramientas de red/recon (`iproute2`, `dhcpcd`, `openvpn`, `bind`, `openbsd-netcat`, `nmap`, `tcpdump`, `socat`, `whois`, `traceroute`, `proxychains-ng`, `ethtool`, `net-tools`), utilidades de passthrough (`usbutils`, `pciutils`, `iw`, `wireless_tools`, `rfkill`), entorno interactivo (`zsh`, `bash`, `kitty`, `tmux`, `nano`, `neovim`, `man-db`, `man-pages`, `ripgrep`, `fd`, `jq`, `7zip`, `openssh`, `gnupg`, `dbus`, `mesa`) y Python compatible con PEP 668 (`python`, `python-pip`, `python-pipx`, `python-virtualenv`).
+- **BlackArch listo bajo demanda:** los repositorios y llaves de BlackArch quedan sincronizados sin inflar la imagen con los 60–120 GB del grupo completo:
+  ```bash
+  # Listar categorías disponibles en BlackArch
+  pacman -Sg | grep blackarch
+
+  # Instalar herramientas individuales o una categoría concreta
+  sudo pacman -S gobuster ffuf sqlmap
+  sudo pacman -S blackarch-recon
+  ```
+- **Python (PEP 668) y AUR:** usa `pipx install <cli>` o `python -m venv` para herramientas Python, y `yay -S <paquete>` / `paru -S <paquete>` según el helper elegido durante `setup`.
 
 ---
 
@@ -98,34 +121,41 @@ flowchart LR
     end
 
     subgraph Docker["Docker (kalighost-macvlan · --ipam-driver=null)"]
-        CONT["Contenedor: kalighost (no-root, NET_ADMIN/NET_RAW, cgroup 166/188/189)"]
-        ETH["eth0 (DHCP del router + kalighost-dhcp-watch)"]
-        VPN["tun0 (OpenVPN / WireGuard aislada)"]
-        KITTY["Kitty (OpenGL/GLX)"]
+        CONT1["kalighost (Kali · no-root, NET_ADMIN/NET_RAW)"]
+        CONT2["ghostrider (Arch + BlackArch + AUR · no-root)"]
+        ETH["eth0 por contenedor (DHCP del router + dhcp-watch)"]
+        VPN["tun0 por contenedor (OpenVPN / WireGuard aislada)"]
+        KITTY["Kitty (OpenGL/Mesa · --title por contenedor)"]
     end
 
-    CLI --> CONT
+    CLI --> CONT1
+    CLI --> CONT2
     NIC <--> NFT
     NM -. roaming .-> NFT
     NFT <--> ETH
-    CONT --- ETH
-    CONT --- VPN
-    CONT --- KITTY
+    CONT1 --- ETH
+    CONT2 --- ETH
+    CONT1 --- VPN
+    CONT2 --- VPN
+    CONT1 --- KITTY
+    CONT2 --- KITTY
     KITTY -. X11 .-> X11
-    HW -- "iw phy set netns / mknod + chown" --> CONT
+    HW -- "iw phy set netns / mknod + chown (exclusivo por contenedor)" --> CONT1
+    HW -. "exclusivo" .-> CONT2
 ```
 
 ### Componentes del repositorio
 
 | Archivo | Rol |
 | --- | --- |
-| [`kalighost.sh`](./kalighost.sh) | Orquestador principal CLI/TUI: preflight multi-distro, instalación en `~/.local`, gestión del ciclo de vida y diagnóstico. |
+| [`kalighost.sh`](./kalighost.sh) | Orquestador principal CLI/TUI: preflight multi-distro, perfiles `kalighost`/`ghostrider`, resolución dinámica, instalación en `~/.local` y diagnóstico. |
 | [`Dockerfile`](./Dockerfile) | Imagen base `kali-rolling` con herramientas de red, `dhcpcd-base`, `openvpn`, Kitty y librerías OpenGL/GLX/EGL. |
-| [`scripts/init.sh`](./scripts/init.sh) | Build de imagen, creación de `kalighost-macvlan` (`--ipam-driver=null`), SELinux condicional, GPU por GID y reglas `device-cgroup`. |
-| [`scripts/pentest.sh`](./scripts/pentest.sh) | Helpers de sesión Bash/Zsh (`pentest`, `pentest-renew`, `pentest-stop`, `pentest-usb`), watcher DHCP y arranque silencioso de Kitty. |
+| [`Dockerfile.arch`](./Dockerfile.arch) | Imagen base `archlinux:base-devel` con Pacman endurecido para Docker, repositorios BlackArch sincronizados, stack base pentest y `yay-bin`/`paru-bin` opcional. |
+| [`scripts/init.sh`](./scripts/init.sh) | Build por distro (`-f`), detección de cambio de distro/AUR por labels OCI, `kalighost-macvlan` multi-contenedor, SELinux condicional, GPU por GID y `--ulimit nofile`. |
+| [`scripts/pentest.sh`](./scripts/pentest.sh) | Wrappers de sesión Bash/Zsh delegando al CLI `kalighost` (sin exportar variables globales), watcher DHCP, guarda de `xhost` multi-contenedor y arranque de Kitty vía `dbus-run-session`. |
 | [`scripts/pentest-posix.sh`](./scripts/pentest-posix.sh) | Aliases POSIX (`sh`/`dash`/`ksh`) apuntando a `~/.local/bin/kalighost`. |
-| [`scripts/wifi-bridge.sh`](./scripts/wifi-bridge.sh) | Gestión idempotente de `table netdev wifi_bridge`, poda de MACs huérfanas y dispatcher `99-zz-kalighost-wifi-bridge`. |
-| [`scripts/usb-passthrough.sh`](./scripts/usb-passthrough.sh) | Detección fail-closed y selector interactivo para attach/detach de Wi-Fi USB (`phyX`), seriales y Bluetooth/USB. |
+| [`scripts/wifi-bridge.sh`](./scripts/wifi-bridge.sh) | Gestión idempotente multi-contenedor de `table netdev wifi_bridge`, poda de MACs huérfanas y dispatcher `99-zz-kalighost-wifi-bridge`. |
+| [`scripts/usb-passthrough.sh`](./scripts/usb-passthrough.sh) | Detección fail-closed, bloqueo de doble-attach entre contenedores hermanos y selector interactivo para Wi-Fi USB (`phyX`), seriales (`dialout`/`uucp`) y Bluetooth/USB. |
 
 ---
 
@@ -149,22 +179,29 @@ flowchart LR
 ## Troubleshooting rápido
 
 - **`pentest` no abre la ventana de Kitty:** ejecuta `pentest --verbose` y verifica `DISPLAY` y los permisos de `xhost` en la sesión gráfica actual.
-- **Cambio de interfaz física padre (`wlo1` ↔ `eth0`):** el roaming entre redes Wi-Fi sobre la misma interfaz es automático; si cambias de adaptador físico padre, ejecuta `kalighost setup` o `./scripts/init.sh --recreate-network`.
+- **Cambio de interfaz física padre (`wlo1` ↔ `eth0`):** el roaming entre redes Wi-Fi sobre la misma interfaz es automático; si cambias de adaptador físico padre, ejecuta `kalighost setup` o `./scripts/init.sh --recreate-network` (reconecta automáticamente todos los contenedores en `kalighost-macvlan`).
 - **No hay ping directo del host a la IP del contenedor:** es el comportamiento esperado del driver `macvlan` en el kernel Linux (el contenedor sí alcanza router, LAN, Internet y otros invitados).
+- **Error `libalpm.so.XX: cannot open shared object file` en `yay`/`paru` tras un `pacman -Syu` mayor (Arch):** `pacman` sigue funcionando normalmente; reconstruye el helper en ~15 segundos dentro de `ghostrider`:
+  ```bash
+  sudo pacman -Syu
+  git clone --depth 1 https://aur.archlinux.org/yay-bin.git /tmp/aur-rebuild && (cd /tmp/aur-rebuild && makepkg -si) && rm -rf /tmp/aur-rebuild
+  ```
+  *(Sustituye `yay-bin` por `paru-bin` si elegiste `paru`.)*
 
 ---
 
 ## Desinstalación
 
 ```bash
-# Previsualizar qué recursos se eliminarán
+# Previsualizar qué recursos se eliminarán (o solo uno de los perfiles)
 kalighost uninstall --dry-run
+kalighost uninstall ghostrider --dry-run
 
-# Detener y eliminar contenedor y red macvlan
+# Desinstalación interactiva (selectiva si coexisten kalighost y ghostrider, o completa con --all)
 kalighost uninstall
 ```
 
-`kalighost uninstall` remueve únicamente la MAC del contenedor de `wifi_bridge` (preservando la tabla si existen VMs QEMU u otros contenedores), conserva la imagen y el workspace opcional, y ofrece confirmación interactiva para limpiar `~/.config/kalighost/env` así como residuos heredados de versiones previas (antiguo dispatcher o configuraciones legadas) si existieran.
+Si eliminas solo un perfil mientras el otro sigue instalado, `kalighost uninstall` conserva intactos `kalighost-macvlan`, `~/.config/kalighost/env`, el CLI local y la tabla compartida `wifi_bridge`. Al eliminar el último contenedor (o usar `--all`), verifica que no queden otros contenedores adjuntos antes de eliminar la red `macvlan` y ofrece limpiar la configuración global y residuos heredados.
 
 Para eliminar también el binario y los helpers locales:
 
