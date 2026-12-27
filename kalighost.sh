@@ -30,6 +30,7 @@ readonly INSTALLED_WIFI_BIN="/usr/local/sbin/wifi-bridge"
 
 readonly CONFIG_DIR="${KALIGHOST_CONFIG_DIR:-${HOME}/.config/kalighost}"
 readonly CONFIG_FILE="${KALIGHOST_CONFIG_FILE:-${CONFIG_DIR}/env}"
+readonly PROFILES_DIR="${CONFIG_DIR}/profiles"
 readonly QEMU_DISPATCHER="/etc/NetworkManager/dispatcher.d/99-qemu-wifi-bridge"
 readonly KALIGHOST_DISPATCHER="/etc/NetworkManager/dispatcher.d/99-zz-kalighost-wifi-bridge"
 readonly LEGACY_DISPATCHER="/etc/NetworkManager/dispatcher.d/99-zz-dockerhack-wifi-bridge"
@@ -41,8 +42,14 @@ DRY_RUN=0
 ASSUME_YES=0
 NO_COLOR_FLAG=0
 VERBOSE=0
+TARGET_SELECTOR=""
+TARGET_ALL=0
+CLI_AUR_HELPER=""
 SUBCMD=""
 SUBCMD_ARGS=()
+RESOLVED_TARGETS=()
+ACTIVE_PROFILE=""
+ACTIVE_PROFILE_FILE=""
 
 # Terminal cleanup state
 _CURSOR_HIDDEN=0
@@ -83,17 +90,32 @@ _handle_sigint() {
 trap _cleanup_on_exit EXIT TERM
 trap _handle_sigint INT
 
-# Capture caller-supplied CLI environment overrides before loading ~/.config/kalighost/env
-_CLI_PENTEST_USER="${PENTEST_USER:-}"
-_CLI_USER_SHELL="${USER_SHELL:-}"
-_CLI_PENTEST_CONTAINER="${PENTEST_CONTAINER:-}"
-_CLI_PENTEST_HOSTNAME="${PENTEST_HOSTNAME:-}"
-_CLI_PENTEST_NETWORK="${PENTEST_NETWORK:-}"
-_CLI_PENTEST_IMAGE="${PENTEST_IMAGE:-}"
-_CLI_WORKSPACE_DIR="${WORKSPACE_DIR:-}"
-_CLI_WORKSPACE_DIR_SET=0
-[[ -n "${WORKSPACE_DIR+x}" ]] && _CLI_WORKSPACE_DIR_SET=1
+# Capture caller-supplied CLI environment overrides before loading config.
+# Ignore stale ambient PENTEST_* exports inherited from legacy pre-multi-profile
+# pentest.sh shell sessions (identified by PENTEST_WIFI_BRIDGE_SCRIPT being set).
+_CLI_BASE_DISTRO="${BASE_DISTRO:-}"
+_CLI_AUR_HELPER="${AUR_HELPER:-}"
 _CLI_PARENT_IFACE="${PARENT_IFACE:-}"
+if [[ -z "${PENTEST_WIFI_BRIDGE_SCRIPT:-}" ]]; then
+    _CLI_PENTEST_USER="${PENTEST_USER:-}"
+    _CLI_USER_SHELL="${USER_SHELL:-}"
+    _CLI_PENTEST_CONTAINER="${PENTEST_CONTAINER:-}"
+    _CLI_PENTEST_HOSTNAME="${PENTEST_HOSTNAME:-}"
+    _CLI_PENTEST_NETWORK="${PENTEST_NETWORK:-}"
+    _CLI_PENTEST_IMAGE="${PENTEST_IMAGE:-}"
+    _CLI_WORKSPACE_DIR="${WORKSPACE_DIR:-}"
+    _CLI_WORKSPACE_DIR_SET=0
+    [[ -n "${WORKSPACE_DIR+x}" ]] && _CLI_WORKSPACE_DIR_SET=1
+else
+    _CLI_PENTEST_USER=""
+    _CLI_USER_SHELL=""
+    _CLI_PENTEST_CONTAINER=""
+    _CLI_PENTEST_HOSTNAME=""
+    _CLI_PENTEST_NETWORK=""
+    _CLI_PENTEST_IMAGE=""
+    _CLI_WORKSPACE_DIR=""
+    _CLI_WORKSPACE_DIR_SET=0
+fi
 
 # ------------------------------------------------------------------------------
 # Dark Matte Visual Identity (Truecolor -> 256-color -> ANSI -> Plain fallback)
@@ -191,7 +213,7 @@ print_banner() {
         right_col[11]='       | . \ (_| | | | |_| | | | | (_) \__ \ |_      '
         right_col[12]='       |_|\_\__,_|_|_|\____|_| |_|\___/|___/\__|     '
         right_col[14]='  ─────────────────────────────────────────────────────  '
-        right_col[16]='Kali macvlan · L2 Wi-Fi MAC-NAT (nftables) · Isolated VPN'
+        right_col[16]='Kali & Arch/BlackArch macvlan · L2 Wi-Fi MAC-NAT · VPN  '
 
         printf '%s╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────╮%s\n' "$C_SLATE" "$C_RESET"
         for (( i = 0; i < 25; i++ )); do
@@ -220,7 +242,7 @@ print_banner() {
         printf '%s│%s           %s| . \\ (_| | | | |_| | | | | (_) \\__ \\ |_ %s          %s│%s\n' "$C_SLATE" "$C_RESET" "${C_BOLD}${C_ACCENT}" "$C_RESET" "$C_SLATE" "$C_RESET"
         printf '%s│%s           %s|_|\\_\\__,_|_|_|\\____|_| |_|\\___/|___/\\__|%s          %s│%s\n' "$C_SLATE" "$C_RESET" "${C_BOLD}${C_ACCENT}" "$C_RESET" "$C_SLATE" "$C_RESET"
         printf '%s│%s                                                              %s│%s\n' "$C_SLATE" "$C_RESET" "$C_SLATE" "$C_RESET"
-        printf '%s│%s  %sKali macvlan · L2 Wi-Fi MAC-NAT (nftables) · Isolated VPN%s   %s│%s\n' "$C_SLATE" "$C_RESET" "$C_MUTED" "$C_RESET" "$C_SLATE" "$C_RESET"
+        printf '%s│%s  %sKali & Arch/BlackArch macvlan · L2 Wi-Fi MAC-NAT · VPN%s      %s│%s\n' "$C_SLATE" "$C_RESET" "$C_MUTED" "$C_RESET" "$C_SLATE" "$C_RESET"
         printf '%s╰──────────────────────────────────────────────────────────────╯%s\n' "$C_SLATE" "$C_RESET"
     fi
 }
@@ -460,83 +482,455 @@ confirm_menu() {
 
 usage() {
     cat <<'EOF'
-Usage: kalighost [global-options] [command] [command-args]
-       ./kalighost.sh [global-options] [command] [command-args]
+Usage: kalighost [global-options] [command] [target] [command-args]
+       ./kalighost.sh [global-options] [command] [target] [command-args]
 
-KaliGhost orchestrator (Kali macvlan + nftables Wi-Fi L2 MAC-NAT + Isolated VPN).
+KaliGhost orchestrator (Kali 'kalighost' & Arch/BlackArch 'ghostrider' macvlan
++ nftables Wi-Fi L2 MAC-NAT + Isolated VPN).
 
 Global options:
-  --dry-run        Preview detected state and planned actions without modifying anything.
-  --yes, -y        Accept defaults and skip interactive confirmations where safe.
-  --verbose, -v    Show detailed diagnostic logs (e.g. during start/restart).
-  --no-color       Disable ANSI colors (also honored via NO_COLOR env var or non-TTY).
-  -h, --help       Show this help message.
+  -t, --target <name>  Select profile/container: kalighost (kali) or ghostrider (arch).
+  --profile <name>     Alias for --target.
+  --all                Target all installed/running containers (stop, restart, renew, uninstall).
+  --aur-helper <h>     AUR helper for Arch setup: yay, paru, or none (default: yay).
+  --dry-run            Preview detected state and planned actions without modifying anything.
+  --yes, -y            Accept defaults and skip interactive confirmations where safe.
+  --verbose, -v        Show detailed diagnostic logs (e.g. during start/restart).
+  --no-color           Disable ANSI colors (also honored via NO_COLOR env var or non-TTY).
+  -h, --help           Show this help message.
 
 Commands:
   setup            Blocking preflight with optional auto-repair, persistent install to
-                   ~/.local/bin/kalighost & ~/.local/share/kalighost, arrow-key interface
-                   & shell selectors, config persistence (~/.config/kalighost/env), init,
+                   ~/.local/bin/kalighost & ~/.local/share/kalighost, distro selector
+                   (Kali -> kalighost, Arch + BlackArch -> ghostrider), AUR helper choice,
+                   config persistence (~/.config/kalighost/{env,profiles/*.env}), init,
                    password setup via chpasswd, and optional NM dispatcher / shell rc.
                    (Default if omitted)
   start            Start container, ensure wifi_bridge, acquire DHCP lease, open Kitty.
+                   Auto-selects when 1 container exists; prompts when both coexist.
   stop             Stop dhcp watcher & container, remove container MAC from wifi_bridge.
   restart          Cleanly stop and start the container, re-acquiring DHCP and opening Kitty.
   renew            Renew DHCP lease inside running container without opening another Kitty.
   usb              Detect and interactively pass host Wi-Fi USB, serial (Arduino/ESP32),
-                   Bluetooth, and USB devices into the running container (or detach them).
-  status           Detailed diagnostic table of config, install, container, VPN, watcher,
-                   host interface, nftables wifi_bridge, and NetworkManager dispatchers.
+                   Bluetooth, and USB devices into a running container (or detach them).
+  status           Detailed diagnostic table of config, install, all containers, VPN,
+                   watcher, host interface, nftables wifi_bridge, and NM dispatchers.
   prune-macs       Remove stale/orphan MAC entries from table netdev wifi_bridge.
-  uninstall        Stop and remove container & macvlan network safely (preserves shared
-                   wifi_bridge for other active VMs/containers and never touches bridgeqemu).
+  uninstall        Stop and remove selected container(s) cleanly (preserves shared network
+                   and wifi_bridge while a sibling container or VM remains active).
 EOF
 }
 
 # ------------------------------------------------------------------------------
-# Config loading & saving (~/.config/kalighost/env — non-sensitive keys only)
+# Multi-profile config loading, discovery & saving (~/.config/kalighost/)
 # ------------------------------------------------------------------------------
-load_config() {
-    if [[ -r "$CONFIG_FILE" ]]; then
-        local line key val
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            [[ -z "$line" || "$line" == \#* ]] && continue
-            [[ "$line" == *=* ]] || continue
-            key="${line%%=*}"
+normalize_target_alias() {
+    local raw="$1"
+    case "$raw" in
+        kali|kalighost)             printf 'kalighost\n' ;;
+        arch|blackarch|ghostrider)  printf 'ghostrider\n' ;;
+        *)                          printf '%s\n' "$raw" ;;
+    esac
+}
+
+profile_file_for() {
+    printf '%s/%s.env\n' "$PROFILES_DIR" "$1"
+}
+
+distro_display_name() {
+    local distro="${1:-kali}"
+    local aur="${2:-none}"
+    if [[ "$distro" == "arch" ]]; then
+        printf 'Arch Linux + BlackArch (AUR: %s)\n' "${aur:-yay}"
+    else
+        printf 'Kali Linux (kali-rolling)\n'
+    fi
+}
+
+_read_env_key() {
+    local cfg="$1"
+    local wanted="$2"
+    [[ -r "$cfg" ]] || return 1
+    local line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"
+        if [[ "$key" == "$wanted" ]]; then
             val="${line#*=}"
             val="${val#\"}"
             val="${val%\"}"
             val="${val#\'}"
             val="${val%\'}"
-            case "$key" in
-                PENTEST_USER)      if [[ -z "$_CLI_PENTEST_USER" ]]; then PENTEST_USER="$val"; fi ;;
-                USER_SHELL)        if [[ -z "$_CLI_USER_SHELL" ]]; then USER_SHELL="$val"; fi ;;
-                PENTEST_CONTAINER) if [[ -z "$_CLI_PENTEST_CONTAINER" ]]; then PENTEST_CONTAINER="$val"; fi ;;
-                PENTEST_HOSTNAME)  if [[ -z "$_CLI_PENTEST_HOSTNAME" ]]; then PENTEST_HOSTNAME="$val"; fi ;;
-                PENTEST_NETWORK)   if [[ -z "$_CLI_PENTEST_NETWORK" ]]; then PENTEST_NETWORK="$val"; fi ;;
-                PENTEST_IMAGE)     if [[ -z "$_CLI_PENTEST_IMAGE" ]]; then PENTEST_IMAGE="$val"; fi ;;
-                WORKSPACE_DIR)     if [[ "$_CLI_WORKSPACE_DIR_SET" -eq 0 ]]; then WORKSPACE_DIR="$val"; fi ;;
-                PARENT_IFACE)      if [[ -z "$_CLI_PARENT_IFACE" ]]; then PARENT_IFACE="$val"; fi ;;
-            esac
-        done < "$CONFIG_FILE"
+            printf '%s\n' "$val"
+            return 0
+        fi
+    done < "$cfg"
+    return 1
+}
+
+load_global_config() {
+    PENTEST_NETWORK=""
+    PARENT_IFACE=""
+
+    if [[ -r "$CONFIG_FILE" ]]; then
+        local val
+        if val="$(_read_env_key "$CONFIG_FILE" PENTEST_NETWORK)"; then
+            PENTEST_NETWORK="$val"
+        fi
+        if val="$(_read_env_key "$CONFIG_FILE" PARENT_IFACE)"; then
+            PARENT_IFACE="$val"
+        fi
+    fi
+
+    [[ -n "$_CLI_PENTEST_NETWORK" ]] && PENTEST_NETWORK="$_CLI_PENTEST_NETWORK"
+    [[ -n "$_CLI_PARENT_IFACE" ]] && PARENT_IFACE="$_CLI_PARENT_IFACE"
+
+    PENTEST_NETWORK="${PENTEST_NETWORK:-kalighost-macvlan}"
+    PARENT_IFACE="${PARENT_IFACE:-}"
+}
+
+_load_profile_file_vars() {
+    local cfg="$1"
+    [[ -r "$cfg" ]] || return 0
+    local line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"
+        val="${line#*=}"
+        val="${val#\"}"
+        val="${val%\"}"
+        val="${val#\'}"
+        val="${val%\'}"
+        case "$key" in
+            BASE_DISTRO)       BASE_DISTRO="$val" ;;
+            AUR_HELPER)        AUR_HELPER="$val" ;;
+            PENTEST_USER)      PENTEST_USER="$val" ;;
+            USER_SHELL)        USER_SHELL="$val" ;;
+            PENTEST_CONTAINER) PENTEST_CONTAINER="$val" ;;
+            PENTEST_HOSTNAME)  PENTEST_HOSTNAME="$val" ;;
+            PENTEST_IMAGE)     PENTEST_IMAGE="$val" ;;
+            WORKSPACE_DIR)     WORKSPACE_DIR="$val" ;;
+        esac
+    done < "$cfg"
+}
+
+load_profile_config() {
+    local profile
+    profile="$(normalize_target_alias "${1:-kalighost}")"
+    ACTIVE_PROFILE="$profile"
+    ACTIVE_PROFILE_FILE="$(profile_file_for "$profile")"
+
+    BASE_DISTRO=""
+    AUR_HELPER=""
+    PENTEST_USER=""
+    USER_SHELL=""
+    PENTEST_CONTAINER=""
+    PENTEST_HOSTNAME=""
+    PENTEST_IMAGE=""
+    WORKSPACE_DIR=""
+
+    if [[ -r "$ACTIVE_PROFILE_FILE" ]]; then
+        _load_profile_file_vars "$ACTIVE_PROFILE_FILE"
+    elif [[ "$profile" == "kalighost" && -r "$CONFIG_FILE" ]]; then
+        # Backward compatibility: inherit legacy flat ~/.config/kalighost/env
+        _load_profile_file_vars "$CONFIG_FILE"
+    fi
+
+    # Infer distro from existing Docker container/image labels when no profile file exists yet
+    if [[ -z "$BASE_DISTRO" ]] && command -v docker >/dev/null 2>&1; then
+        local c_inspect="${PENTEST_CONTAINER:-$profile}"
+        local lbl_distro=""
+        lbl_distro="$(docker inspect -f '{{index .Config.Labels "org.kalighost.distro"}}' "$c_inspect" 2>/dev/null || true)"
+        [[ -n "$lbl_distro" ]] && BASE_DISTRO="$lbl_distro"
+    fi
+
+    if [[ -z "$BASE_DISTRO" ]]; then
+        if [[ "$profile" == "ghostrider" ]]; then
+            BASE_DISTRO="arch"
+        else
+            BASE_DISTRO="kali"
+        fi
+    fi
+
+    [[ -n "$_CLI_BASE_DISTRO" ]] && BASE_DISTRO="$_CLI_BASE_DISTRO"
+    if [[ -n "$CLI_AUR_HELPER" ]]; then
+        AUR_HELPER="$CLI_AUR_HELPER"
+    elif [[ -n "$_CLI_AUR_HELPER" ]]; then
+        AUR_HELPER="$_CLI_AUR_HELPER"
     fi
 
     [[ -n "$_CLI_PENTEST_USER" ]] && PENTEST_USER="$_CLI_PENTEST_USER"
     [[ -n "$_CLI_USER_SHELL" ]] && USER_SHELL="$_CLI_USER_SHELL"
     [[ -n "$_CLI_PENTEST_CONTAINER" ]] && PENTEST_CONTAINER="$_CLI_PENTEST_CONTAINER"
     [[ -n "$_CLI_PENTEST_HOSTNAME" ]] && PENTEST_HOSTNAME="$_CLI_PENTEST_HOSTNAME"
-    [[ -n "$_CLI_PENTEST_NETWORK" ]] && PENTEST_NETWORK="$_CLI_PENTEST_NETWORK"
     [[ -n "$_CLI_PENTEST_IMAGE" ]] && PENTEST_IMAGE="$_CLI_PENTEST_IMAGE"
     [[ "$_CLI_WORKSPACE_DIR_SET" -eq 1 ]] && WORKSPACE_DIR="$_CLI_WORKSPACE_DIR"
-    [[ -n "$_CLI_PARENT_IFACE" ]] && PARENT_IFACE="$_CLI_PARENT_IFACE"
+
+    if [[ "$BASE_DISTRO" == "arch" ]]; then
+        AUR_HELPER="${AUR_HELPER:-yay}"
+        case "$AUR_HELPER" in
+            yay|paru|none) ;;
+            *) die "Unsupported AUR_HELPER '${AUR_HELPER}' (expected: yay, paru, or none)." ;;
+        esac
+    else
+        BASE_DISTRO="kali"
+        AUR_HELPER="none"
+    fi
 
     PENTEST_USER="${PENTEST_USER:-user}"
     USER_SHELL="${USER_SHELL:-/bin/zsh}"
-    PENTEST_CONTAINER="${PENTEST_CONTAINER:-kalighost}"
-    PENTEST_HOSTNAME="${PENTEST_HOSTNAME:-kalighost}"
-    PENTEST_NETWORK="${PENTEST_NETWORK:-kalighost-macvlan}"
-    PENTEST_IMAGE="${PENTEST_IMAGE:-kalighost}"
+    PENTEST_CONTAINER="${PENTEST_CONTAINER:-${profile}}"
+    PENTEST_HOSTNAME="${PENTEST_HOSTNAME:-${PENTEST_CONTAINER}}"
+    PENTEST_IMAGE="${PENTEST_IMAGE:-${profile}}"
     WORKSPACE_DIR="${WORKSPACE_DIR-}"
-    PARENT_IFACE="${PARENT_IFACE:-}"
+}
+
+load_config() {
+    load_global_config
+    local default_profile="kalighost"
+    if [[ -n "$TARGET_SELECTOR" ]]; then
+        default_profile="$(normalize_target_alias "$TARGET_SELECTOR")"
+    elif [[ "$_CLI_BASE_DISTRO" == "arch" ]]; then
+        default_profile="ghostrider"
+    elif [[ -n "$_CLI_PENTEST_CONTAINER" ]]; then
+        default_profile="$(normalize_target_alias "$_CLI_PENTEST_CONTAINER")"
+    fi
+    load_profile_config "$default_profile"
+}
+
+discover_managed_profiles() {
+    local -a raw_profiles=()
+    local f base cname
+
+    if [[ -d "$PROFILES_DIR" ]]; then
+        for f in "${PROFILES_DIR}"/*.env; do
+            [[ -r "$f" ]] || continue
+            base="$(basename "$f" .env)"
+            [[ -n "$base" ]] && raw_profiles+=("$base")
+        done
+    fi
+
+    # Legacy flat config counts as kalighost (or its configured container) if present
+    if [[ -r "$CONFIG_FILE" ]]; then
+        if cname="$(_read_env_key "$CONFIG_FILE" PENTEST_CONTAINER)" && [[ -n "$cname" ]]; then
+            raw_profiles+=("$(normalize_target_alias "$cname")")
+        fi
+    fi
+
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        for cname in kalighost ghostrider; do
+            if docker container inspect "$cname" >/dev/null 2>&1; then
+                raw_profiles+=("$cname")
+            fi
+        done
+        while IFS= read -r cname; do
+            [[ -n "$cname" ]] && raw_profiles+=("$cname")
+        done < <(docker ps -a --filter "label=org.kalighost.managed=true" --format '{{.Names}}' 2>/dev/null || true)
+    fi
+
+    # Deduplicate with canonical ordering: kalighost first, ghostrider second, then others sorted
+    local -a ordered=()
+    local p seen
+    for p in kalighost ghostrider; do
+        for seen in "${raw_profiles[@]+"${raw_profiles[@]}"}"; do
+            if [[ "$seen" == "$p" ]]; then
+                ordered+=("$p")
+                break
+            fi
+        done
+    done
+
+    local extra
+    while IFS= read -r extra; do
+        [[ -z "$extra" || "$extra" == "kalighost" || "$extra" == "ghostrider" ]] && continue
+        ordered+=("$extra")
+    done < <(printf '%s\n' "${raw_profiles[@]+"${raw_profiles[@]}"}" | sed '/^$/d' | sort -u)
+
+    if (( ${#ordered[@]} > 0 )); then
+        printf '%s\n' "${ordered[@]}"
+    fi
+}
+
+discover_existing_profiles() {
+    command -v docker >/dev/null 2>&1 || return 0
+    docker info >/dev/null 2>&1 || return 0
+    local p cname
+    while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        cname=""
+        if [[ -r "$(profile_file_for "$p")" ]]; then
+            cname="$(_read_env_key "$(profile_file_for "$p")" PENTEST_CONTAINER 2>/dev/null || true)"
+        elif [[ "$p" == "kalighost" && -r "$CONFIG_FILE" ]]; then
+            cname="$(_read_env_key "$CONFIG_FILE" PENTEST_CONTAINER 2>/dev/null || true)"
+        fi
+        cname="${cname:-$p}"
+        if docker container inspect "$cname" >/dev/null 2>&1; then
+            printf '%s\n' "$p"
+        fi
+    done < <(discover_managed_profiles)
+}
+
+profile_container_name() {
+    local p="$1"
+    local cname=""
+    if [[ -r "$(profile_file_for "$p")" ]]; then
+        cname="$(_read_env_key "$(profile_file_for "$p")" PENTEST_CONTAINER 2>/dev/null || true)"
+    elif [[ "$p" == "kalighost" && -r "$CONFIG_FILE" ]]; then
+        cname="$(_read_env_key "$CONFIG_FILE" PENTEST_CONTAINER 2>/dev/null || true)"
+    fi
+    printf '%s\n' "${cname:-$p}"
+}
+
+profile_distro_name() {
+    local p="$1"
+    local d=""
+    if [[ -r "$(profile_file_for "$p")" ]]; then
+        d="$(_read_env_key "$(profile_file_for "$p")" BASE_DISTRO 2>/dev/null || true)"
+    fi
+    if [[ -z "$d" ]] && command -v docker >/dev/null 2>&1; then
+        local cname
+        cname="$(profile_container_name "$p")"
+        d="$(docker inspect -f '{{index .Config.Labels "org.kalighost.distro"}}' "$cname" 2>/dev/null || true)"
+    fi
+    if [[ -z "$d" ]]; then
+        [[ "$p" == "ghostrider" ]] && d="arch" || d="kali"
+    fi
+    printf '%s\n' "$d"
+}
+
+profile_running_state() {
+    local cname
+    cname="$(profile_container_name "$1")"
+    if ! command -v docker >/dev/null 2>&1 || ! docker container inspect "$cname" >/dev/null 2>&1; then
+        printf 'not created\n'
+    elif [[ "$(docker inspect -f '{{.State.Running}}' "$cname" 2>/dev/null || printf 'false')" == "true" ]]; then
+        printf 'running\n'
+    else
+        printf 'stopped\n'
+    fi
+}
+
+profile_menu_row() {
+    local p="$1"
+    local cname distro state dshort
+    cname="$(profile_container_name "$p")"
+    distro="$(profile_distro_name "$p")"
+    state="$(profile_running_state "$p")"
+    if [[ "$distro" == "arch" ]]; then
+        dshort="Arch + BlackArch"
+    else
+        dshort="Kali Linux"
+    fi
+    printf '%-14s (%-16s · %s)\n' "$cname" "$dshort" "$state"
+}
+
+# Resolve target container profile(s) dynamically for container subcommands.
+# Usage: resolve_targets <mode> <prompt>
+#   mode: single_existing | multi_existing | multi_running | multi_stop | multi_uninstall
+resolve_targets() {
+    local mode="$1"
+    local prompt="${2:-Select target container:}"
+    RESOLVED_TARGETS=()
+
+    local -a candidates=()
+    local p st
+
+    if [[ -n "$TARGET_SELECTOR" ]]; then
+        local norm
+        norm="$(normalize_target_alias "$TARGET_SELECTOR")"
+        RESOLVED_TARGETS=("$norm")
+        return 0
+    fi
+
+    if [[ "$mode" == "multi_uninstall" ]]; then
+        while IFS= read -r p; do
+            [[ -n "$p" ]] && candidates+=("$p")
+        done < <(discover_managed_profiles)
+    else
+        while IFS= read -r p; do
+            [[ -n "$p" ]] && candidates+=("$p")
+        done < <(discover_existing_profiles)
+    fi
+
+    if [[ "$mode" == "multi_running" ]]; then
+        local -a running_only=()
+        for p in "${candidates[@]+"${candidates[@]}"}"; do
+            st="$(profile_running_state "$p")"
+            [[ "$st" == "running" ]] && running_only+=("$p")
+        done
+        candidates=("${running_only[@]+"${running_only[@]}"}")
+    elif [[ "$mode" == "multi_stop" ]]; then
+        local -a running_stop=()
+        for p in "${candidates[@]+"${candidates[@]}"}"; do
+            st="$(profile_running_state "$p")"
+            [[ "$st" == "running" ]] && running_stop+=("$p")
+        done
+        if (( ${#running_stop[@]} == 1 )); then
+            RESOLVED_TARGETS=("${running_stop[0]}")
+            return 0
+        elif (( ${#running_stop[@]} > 1 )); then
+            candidates=("${running_stop[@]}")
+        fi
+    fi
+
+    if [[ "$TARGET_ALL" -eq 1 ]]; then
+        if (( ${#candidates[@]} == 0 )); then
+            if [[ "$mode" == "multi_uninstall" ]]; then
+                return 0
+            fi
+            die "No matching containers found for --all."
+        fi
+        RESOLVED_TARGETS=("${candidates[@]}")
+        return 0
+    fi
+
+    if (( ${#candidates[@]} == 0 )); then
+        if [[ "$mode" == "multi_uninstall" ]]; then
+            return 0
+        elif [[ "$mode" == "multi_running" ]]; then
+            die "No running KaliGhost containers found. Start one with 'kalighost start' (or 'pentest') first."
+        else
+            die "No KaliGhost containers found. Run 'kalighost setup' first."
+        fi
+    fi
+
+    if (( ${#candidates[@]} == 1 )); then
+        RESOLVED_TARGETS=("${candidates[0]}")
+        return 0
+    fi
+
+    # 2 or more candidates
+    if [[ "$ASSUME_YES" -eq 1 || ! -t 0 || ! -t 1 ]]; then
+        local hint="--target <kalighost|ghostrider>"
+        [[ "$mode" != "single_existing" ]] && hint="${hint} or --all"
+        die "Multiple containers available (${candidates[*]}). Re-run with ${hint}."
+    fi
+
+    local -a rows=()
+    for p in "${candidates[@]}"; do
+        rows+=("$(profile_menu_row "$p")")
+    done
+    local has_all_opt=0
+    if [[ "$mode" != "single_existing" ]]; then
+        has_all_opt=1
+        if [[ "$mode" == "multi_uninstall" ]]; then
+            rows+=("All containers (full uninstall)")
+        else
+            rows+=("All containers (${candidates[*]})")
+        fi
+    fi
+
+    if ! select_menu "$prompt" 0 "${rows[@]}"; then
+        die "Selection cancelled by user."
+    fi
+
+    if [[ "$has_all_opt" -eq 1 && "$MENU_SELECTED_IDX" -eq "${#candidates[@]}" ]]; then
+        RESOLVED_TARGETS=("${candidates[@]}")
+    else
+        RESOLVED_TARGETS=("${candidates[$MENU_SELECTED_IDX]}")
+    fi
 }
 
 format_workspace_label() {
@@ -548,36 +942,63 @@ format_workspace_label() {
 }
 
 save_config() {
-    mkdir -p "$CONFIG_DIR"
-    chmod 0700 "$CONFIG_DIR"
+    mkdir -p "$CONFIG_DIR" "$PROFILES_DIR"
+    chmod 0700 "$CONFIG_DIR" "$PROFILES_DIR"
 
-    local rendered
-    rendered="$(cat <<EOF
-# KaliGhost non-sensitive configuration (managed by kalighost.sh)
-# Passwords are NEVER stored in this file.
-PENTEST_USER="${PENTEST_USER}"
-USER_SHELL="${USER_SHELL}"
-PENTEST_CONTAINER="${PENTEST_CONTAINER}"
-PENTEST_HOSTNAME="${PENTEST_HOSTNAME}"
+    local global_rendered
+    global_rendered="$(cat <<EOF
+# KaliGhost global host configuration (managed by kalighost.sh)
+# Per-container profiles live in ${PROFILES_DIR}/<profile>.env
+# Passwords are NEVER stored in config files.
 PENTEST_NETWORK="${PENTEST_NETWORK}"
-PENTEST_IMAGE="${PENTEST_IMAGE}"
-WORKSPACE_DIR="${WORKSPACE_DIR}"
 PARENT_IFACE="${PARENT_IFACE}"
 EOF
 )"
 
-    if [[ -f "$CONFIG_FILE" ]] && [[ "$(cat "$CONFIG_FILE" 2>/dev/null || true)" == "$rendered" ]]; then
+    if [[ -f "$CONFIG_FILE" ]] && [[ "$(cat "$CONFIG_FILE" 2>/dev/null || true)" == "$global_rendered" ]]; then
         chmod 0600 "$CONFIG_FILE"
-        tag_ok "Configuration ${CONFIG_FILE} already up to date (reusing)"
-        return 0
+        tag_ok "Global configuration ${CONFIG_FILE} already up to date (reusing)"
+    else
+        (
+            umask 077
+            printf '%s\n' "$global_rendered" > "$CONFIG_FILE"
+        )
+        chmod 0600 "$CONFIG_FILE"
+        tag_ok "Saved global configuration to ${CONFIG_FILE} (0600)"
     fi
 
-    (
-        umask 077
-        printf '%s\n' "$rendered" > "$CONFIG_FILE"
-    )
-    chmod 0600 "$CONFIG_FILE"
-    tag_ok "Saved configuration to ${CONFIG_FILE} (0600)"
+    local profile_name="${ACTIVE_PROFILE:-$(normalize_target_alias "$PENTEST_CONTAINER")}"
+    local profile_file
+    profile_file="$(profile_file_for "$profile_name")"
+    ACTIVE_PROFILE="$profile_name"
+    ACTIVE_PROFILE_FILE="$profile_file"
+
+    local profile_rendered
+    profile_rendered="$(cat <<EOF
+# KaliGhost profile '${profile_name}' (managed by kalighost.sh)
+# Passwords are NEVER stored in this file.
+BASE_DISTRO="${BASE_DISTRO}"
+AUR_HELPER="${AUR_HELPER}"
+PENTEST_USER="${PENTEST_USER}"
+USER_SHELL="${USER_SHELL}"
+PENTEST_CONTAINER="${PENTEST_CONTAINER}"
+PENTEST_HOSTNAME="${PENTEST_HOSTNAME}"
+PENTEST_IMAGE="${PENTEST_IMAGE}"
+WORKSPACE_DIR="${WORKSPACE_DIR}"
+EOF
+)"
+
+    if [[ -f "$profile_file" ]] && [[ "$(cat "$profile_file" 2>/dev/null || true)" == "$profile_rendered" ]]; then
+        chmod 0600 "$profile_file"
+        tag_ok "Profile configuration ${profile_file} already up to date (reusing)"
+    else
+        (
+            umask 077
+            printf '%s\n' "$profile_rendered" > "$profile_file"
+        )
+        chmod 0600 "$profile_file"
+        tag_ok "Saved profile configuration to ${profile_file} (0600)"
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -1159,10 +1580,54 @@ select_parent_interface() {
 }
 
 # ------------------------------------------------------------------------------
-# Customization Wizard
+# Profile / Distro Selection & Customization Wizard
 # ------------------------------------------------------------------------------
+select_setup_profile() {
+    print_section "Base Distribution Profile"
+
+    if [[ -n "$TARGET_SELECTOR" ]]; then
+        load_profile_config "$TARGET_SELECTOR"
+        tag_ok "Selected profile: ${ACTIVE_PROFILE} ($(distro_display_name "$BASE_DISTRO" "$AUR_HELPER"))"
+        return 0
+    fi
+
+    if [[ -n "$_CLI_BASE_DISTRO" ]]; then
+        local from_env="kalighost"
+        [[ "$_CLI_BASE_DISTRO" == "arch" ]] && from_env="ghostrider"
+        load_profile_config "$from_env"
+        tag_ok "Selected profile from BASE_DISTRO: ${ACTIVE_PROFILE} ($(distro_display_name "$BASE_DISTRO" "$AUR_HELPER"))"
+        return 0
+    fi
+
+    if [[ "$DRY_RUN" -eq 1 || "$ASSUME_YES" -eq 1 || ! -t 0 || ! -t 1 ]]; then
+        load_profile_config "kalighost"
+        tag_info "Non-interactive / dry-run mode: using profile '${ACTIVE_PROFILE}' ($(distro_display_name "$BASE_DISTRO" "$AUR_HELPER"))."
+        return 0
+    fi
+
+    local kali_badge="new" arch_badge="new"
+    local kali_state arch_state
+    kali_state="$(profile_running_state kalighost)"
+    arch_state="$(profile_running_state ghostrider)"
+    [[ "$kali_state" != "not created" ]] && kali_badge="installed · ${kali_state}"
+    [[ "$arch_state" != "not created" ]] && arch_badge="installed · ${arch_state}"
+
+    if ! select_menu "Select base distribution to install or configure:" 0 \
+        "Kali Linux            -> container 'kalighost'   [${kali_badge}]" \
+        "Arch Linux + BlackArch -> container 'ghostrider' [${arch_badge}]"; then
+        die "Setup cancelled by user."
+    fi
+
+    if [[ "$MENU_SELECTED_IDX" -eq 0 ]]; then
+        load_profile_config "kalighost"
+    else
+        load_profile_config "ghostrider"
+    fi
+    tag_ok "Selected profile: ${ACTIVE_PROFILE} ($(distro_display_name "$BASE_DISTRO" "$AUR_HELPER"))"
+}
+
 run_wizard() {
-    print_section "Customization"
+    print_section "Customization (${ACTIVE_PROFILE} · $(distro_display_name "$BASE_DISTRO" "$AUR_HELPER"))"
 
     REBUILD_IMAGE=0
     USER_PASSWORD=""
@@ -1178,6 +1643,28 @@ run_wizard() {
     fi
 
     local input=""
+
+    if [[ "$BASE_DISTRO" == "arch" ]]; then
+        local aur_default_idx=0
+        case "$AUR_HELPER" in
+            yay)  aur_default_idx=0 ;;
+            paru) aur_default_idx=1 ;;
+            none) aur_default_idx=2 ;;
+        esac
+        if ! select_menu "Select AUR helper for Arch Linux (${PENTEST_CONTAINER}):" "$aur_default_idx" \
+            "yay   (yay-bin  — recommended, pacman-like syntax)" \
+            "paru  (paru-bin — Rust-based, stricter PKGBUILD review)" \
+            "none  (skip AUR helper — official Arch + BlackArch repos only)"; then
+            die "Setup cancelled by user."
+        fi
+        case "$MENU_SELECTED_IDX" in
+            0) AUR_HELPER="yay" ;;
+            1) AUR_HELPER="paru" ;;
+            2) AUR_HELPER="none" ;;
+        esac
+        tag_ok "Selected AUR helper: ${AUR_HELPER}"
+        printf '\n'
+    fi
 
     printf '  %s[?]%s Container username %s[%s]%s: ' "${C_BOLD}${C_ACCENT}" "$C_RESET" "$C_SLATE" "$PENTEST_USER" "$C_RESET"
     read -r input || true
@@ -1197,9 +1684,15 @@ run_wizard() {
     tag_ok "Selected shell: ${USER_SHELL}"
     printf '\n'
 
+    local prev_container="$PENTEST_CONTAINER"
     printf '  %s[?]%s Container name %s[%s]%s: ' "${C_BOLD}${C_ACCENT}" "$C_RESET" "$C_SLATE" "$PENTEST_CONTAINER" "$C_RESET"
     read -r input || true
-    [[ -n "$input" ]] && PENTEST_CONTAINER="$input"
+    if [[ -n "$input" ]]; then
+        PENTEST_CONTAINER="$input"
+        if [[ "$PENTEST_HOSTNAME" == "$prev_container" ]]; then
+            PENTEST_HOSTNAME="$PENTEST_CONTAINER"
+        fi
+    fi
 
     printf '  %s[?]%s Container hostname %s[%s]%s: ' "${C_BOLD}${C_ACCENT}" "$C_RESET" "$C_SLATE" "$PENTEST_HOSTNAME" "$C_RESET"
     read -r input || true
@@ -1232,10 +1725,21 @@ run_wizard() {
     fi
 
     if [[ "$image_exists" -eq 1 ]]; then
+        local existing_distro existing_aur
+        existing_distro="$(docker image inspect -f '{{index .Config.Labels "org.kalighost.distro"}}' "$PENTEST_IMAGE" 2>/dev/null || true)"
+        existing_aur="$(docker image inspect -f '{{index .Config.Labels "org.kalighost.aur_helper"}}' "$PENTEST_IMAGE" 2>/dev/null || true)"
+        [[ -z "$existing_distro" ]] && existing_distro="kali"
+        [[ -z "$existing_aur" ]] && existing_aur="none"
+
         printf '\n'
-        tag_info "Docker image '${PENTEST_IMAGE}' already exists (reused by default)."
-        if confirm_menu "Rebuild Docker image '${PENTEST_IMAGE}'?" "N"; then
+        if [[ "$existing_distro" != "$BASE_DISTRO" ]] || [[ "$BASE_DISTRO" == "arch" && "$existing_aur" != "$AUR_HELPER" ]]; then
+            tag_warn "Existing image '${PENTEST_IMAGE}' (${existing_distro}/${existing_aur}) differs from requested (${BASE_DISTRO}/${AUR_HELPER}); scheduling rebuild."
             REBUILD_IMAGE=1
+        else
+            tag_info "Docker image '${PENTEST_IMAGE}' already exists (reused by default)."
+            if confirm_menu "Rebuild Docker image '${PENTEST_IMAGE}'?" "N"; then
+                REBUILD_IMAGE=1
+            fi
         fi
     fi
 
@@ -1372,6 +1876,11 @@ install_local_runtime() {
     fi
     if install_file_if_changed "${SOURCE_REPO_DIR}/Dockerfile" "${DATA_DIR}/Dockerfile" 644; then
         changed=1
+    fi
+    if [[ -f "${SOURCE_REPO_DIR}/Dockerfile.arch" ]]; then
+        if install_file_if_changed "${SOURCE_REPO_DIR}/Dockerfile.arch" "${DATA_DIR}/Dockerfile.arch" 644; then
+            changed=1
+        fi
     fi
     if [[ -f "${SOURCE_REPO_DIR}/.dockerignore" ]]; then
         if install_file_if_changed "${SOURCE_REPO_DIR}/.dockerignore" "${DATA_DIR}/.dockerignore" 644; then
@@ -1550,8 +2059,9 @@ cmd_setup() {
     fi
 
     if [[ "$DRY_RUN" -eq 0 && "$ASSUME_YES" -eq 0 && -t 0 && -t 1 ]]; then
-        render_screen "Step 2/4 · Customization  |  Parent: ${PARENT_IFACE} ($(iface_type_label "$PARENT_IFACE"))"
+        render_screen "Step 2/4 · Profile & Customization  |  Parent: ${PARENT_IFACE} ($(iface_type_label "$PARENT_IFACE"))"
     fi
+    select_setup_profile
     run_wizard
 
     local need_recreate_net=0
@@ -1568,7 +2078,9 @@ cmd_setup() {
 
     # Detect existing container missing --security-opt label=disable on SELinux hosts
     if docker container inspect "$PENTEST_CONTAINER" >/dev/null 2>&1; then
-        if selinux_is_active; then
+        if [[ "$REBUILD_IMAGE" -eq 1 ]]; then
+            need_recreate_container=1
+        elif selinux_is_active; then
             local sec_opts
             sec_opts="$(docker inspect -f '{{.HostConfig.SecurityOpt}}' "$PENTEST_CONTAINER" 2>/dev/null || true)"
             if [[ "$sec_opts" != *"label=disable"* ]]; then
@@ -1607,7 +2119,7 @@ cmd_setup() {
 
     local container_plan_label="create"
     if [[ "$need_recreate_container" -eq 1 ]]; then
-        container_plan_label="recreate with --security-opt label=disable"
+        container_plan_label="recreate"
     elif docker container inspect "$PENTEST_CONTAINER" >/dev/null 2>&1; then
         container_plan_label="reuse existing"
     fi
@@ -1619,7 +2131,9 @@ cmd_setup() {
     tag_plan "Configuration, persistent install & Docker environment:"
     table_row "CLI binary" "${INSTALLED_CLI} (0755)"
     table_row "Helper scripts" "${INSTALLED_SCRIPTS_DIR}/"
-    table_row "Config file" "${CONFIG_FILE} (dir 0700, file 0600 — no secrets)"
+    table_row "Global config" "${CONFIG_FILE} (0600 — network/interface)"
+    table_row "Profile config" "${ACTIVE_PROFILE_FILE} (0600 — no secrets)"
+    table_row "Base distro" "$(distro_display_name "$BASE_DISTRO" "$AUR_HELPER")"
     table_row "Parent interface" "${PARENT_IFACE} ($(iface_type_label "$PARENT_IFACE"))"
     table_row "Container / Hostname" "${PENTEST_CONTAINER} (${container_plan_label}) / ${PENTEST_HOSTNAME}"
     if selinux_is_active; then
@@ -1640,11 +2154,16 @@ cmd_setup() {
         check_local_bin_path
 
         print_section "Dry-Run Preview (scripts/init.sh)"
-        local -a init_dry_args=(--dry-run)
+        local -a init_dry_args=(--dry-run --distro "$BASE_DISTRO")
+        [[ "$BASE_DISTRO" == "arch" ]] && init_dry_args+=(--aur-helper "$AUR_HELPER")
         [[ "$REBUILD_IMAGE" -eq 1 ]] && init_dry_args+=(--build)
         [[ "$need_recreate_net" -eq 1 ]] && init_dry_args+=(--recreate-network)
         [[ "$need_recreate_container" -eq 1 ]] && init_dry_args+=(--recreate)
 
+        BASE_DISTRO="$BASE_DISTRO" \
+        AUR_HELPER="$AUR_HELPER" \
+        KALIGHOST_PROFILE="$ACTIVE_PROFILE" \
+        KALIGHOST_PROFILE_FILE="$ACTIVE_PROFILE_FILE" \
         PENTEST_USER="$PENTEST_USER" \
         USER_SHELL="$USER_SHELL" \
         PENTEST_CONTAINER="$PENTEST_CONTAINER" \
@@ -1716,16 +2235,43 @@ cmd_setup() {
     fi
 
     if [[ "$img_ready" -eq 0 || "$net_ready" -eq 0 || "$container_ready" -eq 0 ]]; then
-        local -a init_args=(--yes)
+        local -a init_args=(--yes --distro "$BASE_DISTRO")
+        [[ "$BASE_DISTRO" == "arch" ]] && init_args+=(--aur-helper "$AUR_HELPER")
         [[ "$REBUILD_IMAGE" -eq 1 ]] && init_args+=(--build)
         [[ "$need_recreate_net" -eq 1 ]] && init_args+=(--recreate-network)
         [[ "$need_recreate_container" -eq 1 ]] && init_args+=(--recreate)
 
         if [[ "$img_ready" -eq 0 ]]; then
             # Stream build output directly so progress is visible
-            "$INIT_SCRIPT" "${init_args[@]}"
+            BASE_DISTRO="$BASE_DISTRO" \
+            AUR_HELPER="$AUR_HELPER" \
+            KALIGHOST_PROFILE="$ACTIVE_PROFILE" \
+            KALIGHOST_PROFILE_FILE="$ACTIVE_PROFILE_FILE" \
+            PENTEST_USER="$PENTEST_USER" \
+            USER_SHELL="$USER_SHELL" \
+            PENTEST_CONTAINER="$PENTEST_CONTAINER" \
+            PENTEST_HOSTNAME="$PENTEST_HOSTNAME" \
+            PENTEST_NETWORK="$PENTEST_NETWORK" \
+            PENTEST_IMAGE="$PENTEST_IMAGE" \
+            WORKSPACE_DIR="$WORKSPACE_DIR" \
+            PARENT_IFACE="$PARENT_IFACE" \
+                "$INIT_SCRIPT" "${init_args[@]}"
         else
-            run_with_spinner "Initializing Docker macvlan network & container" "$INIT_SCRIPT" "${init_args[@]}"
+            run_with_spinner "Initializing Docker macvlan network & container (${PENTEST_CONTAINER})" \
+                env \
+                BASE_DISTRO="$BASE_DISTRO" \
+                AUR_HELPER="$AUR_HELPER" \
+                KALIGHOST_PROFILE="$ACTIVE_PROFILE" \
+                KALIGHOST_PROFILE_FILE="$ACTIVE_PROFILE_FILE" \
+                PENTEST_USER="$PENTEST_USER" \
+                USER_SHELL="$USER_SHELL" \
+                PENTEST_CONTAINER="$PENTEST_CONTAINER" \
+                PENTEST_HOSTNAME="$PENTEST_HOSTNAME" \
+                PENTEST_NETWORK="$PENTEST_NETWORK" \
+                PENTEST_IMAGE="$PENTEST_IMAGE" \
+                WORKSPACE_DIR="$WORKSPACE_DIR" \
+                PARENT_IFACE="$PARENT_IFACE" \
+                "$INIT_SCRIPT" "${init_args[@]}"
         fi
     else
         tag_ok "Docker image, macvlan network, and container are already configured (nothing to recreate)"
@@ -1765,68 +2311,195 @@ cmd_setup() {
     print_section "Setup Summary"
     table_row "CLI binary" "${INSTALLED_CLI}"
     table_row "Helper scripts" "${INSTALLED_SCRIPTS_DIR}"
-    table_row "Config" "${CONFIG_FILE}"
+    table_row "Global config" "${CONFIG_FILE}"
+    table_row "Profile config" "${ACTIVE_PROFILE_FILE}"
+    table_row "Base distro" "$(distro_display_name "$BASE_DISTRO" "$AUR_HELPER")"
     table_row "Parent Interface" "${PARENT_IFACE} ($(iface_type_label "$PARENT_IFACE"))"
     table_row "Container" "${PENTEST_CONTAINER} (user: ${PENTEST_USER}, shell: ${USER_SHELL})"
     table_row "Network" "${PENTEST_NETWORK} (macvlan, dynamic DHCP)"
-    table_row "Next command" "kalighost start   (or: pentest)"
+    table_row "Next command" "kalighost start ${ACTIVE_PROFILE}   (or: pentest)"
 }
 
 # ------------------------------------------------------------------------------
-# Subcommands: start / stop / restart / renew (delegate to scripts/pentest.sh)
+# Subcommands: start / stop / restart / renew (dynamic target dispatch)
 # ------------------------------------------------------------------------------
+_extract_positional_target() {
+    local -a remaining=()
+    local arg
+    for arg in "${SUBCMD_ARGS[@]+"${SUBCMD_ARGS[@]}"}"; do
+        if [[ -z "$TARGET_SELECTOR" && "$arg" != -* ]]; then
+            TARGET_SELECTOR="$arg"
+        else
+            remaining+=("$arg")
+        fi
+    done
+    SUBCMD_ARGS=("${remaining[@]+"${remaining[@]}"}")
+}
+
 cmd_start() {
+    _extract_positional_target
+    resolve_targets "single_existing" "Select container to start:"
+    load_profile_config "${RESOLVED_TARGETS[0]}"
+
     local -a start_args=()
     [[ "$VERBOSE" -eq 1 ]] && start_args+=(--verbose)
     if (( ${#SUBCMD_ARGS[@]} > 0 )); then
         start_args+=("${SUBCMD_ARGS[@]}")
     fi
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        tag_plan "[DRY-RUN] Would start container '${PENTEST_CONTAINER}' (network: ${PENTEST_NETWORK}, user: ${PENTEST_USER}${VERBOSE:+, verbose=${VERBOSE}})."
+        tag_plan "[DRY-RUN] Would start container '${PENTEST_CONTAINER}' ($(distro_display_name "$BASE_DISTRO" "$AUR_HELPER"), network: ${PENTEST_NETWORK}, user: ${PENTEST_USER}${VERBOSE:+, verbose=${VERBOSE}})."
         return 0
     fi
     # shellcheck disable=SC1090
     source "$PENTEST_SCRIPT"
-    pentest ${start_args[@]+"${start_args[@]}"}
+    _KALIGHOST_INTERNAL_RUNTIME=1 \
+    KALIGHOST_PROFILE_FILE="$ACTIVE_PROFILE_FILE" \
+    PENTEST_CONTAINER="$PENTEST_CONTAINER" \
+    PENTEST_NETWORK="$PENTEST_NETWORK" \
+    PENTEST_USER="$PENTEST_USER" \
+    PENTEST_HOSTNAME="$PENTEST_HOSTNAME" \
+    USER_SHELL="$USER_SHELL" \
+    PENTEST_IMAGE="$PENTEST_IMAGE" \
+    WORKSPACE_DIR="$WORKSPACE_DIR" \
+    PENTEST_WIFI_BRIDGE_SCRIPT="$WIFI_BRIDGE_SCRIPT" \
+        pentest ${start_args[@]+"${start_args[@]}"}
 }
 
 cmd_stop() {
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-        tag_plan "[DRY-RUN] Would stop DHCP watcher and container '${PENTEST_CONTAINER}' and remove its MAC from wifi_bridge."
-        return 0
-    fi
-    # shellcheck disable=SC1090
-    source "$PENTEST_SCRIPT"
-    pentest-stop
+    _extract_positional_target
+    resolve_targets "multi_stop" "Select container(s) to stop:"
+
+    local target
+    for target in "${RESOLVED_TARGETS[@]}"; do
+        load_profile_config "$target"
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            tag_plan "[DRY-RUN] Would stop DHCP watcher and container '${PENTEST_CONTAINER}' and remove its MAC from wifi_bridge."
+            continue
+        fi
+        # shellcheck disable=SC1090
+        source "$PENTEST_SCRIPT"
+        _KALIGHOST_INTERNAL_RUNTIME=1 \
+        KALIGHOST_PROFILE_FILE="$ACTIVE_PROFILE_FILE" \
+        PENTEST_CONTAINER="$PENTEST_CONTAINER" \
+        PENTEST_NETWORK="$PENTEST_NETWORK" \
+        PENTEST_USER="$PENTEST_USER" \
+        PENTEST_HOSTNAME="$PENTEST_HOSTNAME" \
+        USER_SHELL="$USER_SHELL" \
+        PENTEST_IMAGE="$PENTEST_IMAGE" \
+        WORKSPACE_DIR="$WORKSPACE_DIR" \
+        PENTEST_WIFI_BRIDGE_SCRIPT="$WIFI_BRIDGE_SCRIPT" \
+            pentest-stop
+    done
 }
 
 cmd_restart() {
+    _extract_positional_target
+    resolve_targets "multi_existing" "Select container(s) to restart:"
+
     local -a start_args=()
     [[ "$VERBOSE" -eq 1 ]] && start_args+=(--verbose)
     if (( ${#SUBCMD_ARGS[@]} > 0 )); then
         start_args+=("${SUBCMD_ARGS[@]}")
     fi
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-        tag_plan "[DRY-RUN] Would stop and restart container '${PENTEST_CONTAINER}' (network: ${PENTEST_NETWORK}, user: ${PENTEST_USER}${VERBOSE:+, verbose=${VERBOSE}})."
-        return 0
-    fi
-    # shellcheck disable=SC1090
-    source "$PENTEST_SCRIPT"
-    pentest-stop
-    pentest ${start_args[@]+"${start_args[@]}"}
+
+    local target
+    for target in "${RESOLVED_TARGETS[@]}"; do
+        load_profile_config "$target"
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            tag_plan "[DRY-RUN] Would stop and restart container '${PENTEST_CONTAINER}' ($(distro_display_name "$BASE_DISTRO" "$AUR_HELPER"), network: ${PENTEST_NETWORK}, user: ${PENTEST_USER}${VERBOSE:+, verbose=${VERBOSE}})."
+            continue
+        fi
+        # shellcheck disable=SC1090
+        source "$PENTEST_SCRIPT"
+        _KALIGHOST_INTERNAL_RUNTIME=1 \
+        KALIGHOST_PROFILE_FILE="$ACTIVE_PROFILE_FILE" \
+        PENTEST_CONTAINER="$PENTEST_CONTAINER" \
+        PENTEST_NETWORK="$PENTEST_NETWORK" \
+        PENTEST_USER="$PENTEST_USER" \
+        PENTEST_HOSTNAME="$PENTEST_HOSTNAME" \
+        USER_SHELL="$USER_SHELL" \
+        PENTEST_IMAGE="$PENTEST_IMAGE" \
+        WORKSPACE_DIR="$WORKSPACE_DIR" \
+        PENTEST_WIFI_BRIDGE_SCRIPT="$WIFI_BRIDGE_SCRIPT" \
+            pentest-stop
+        _KALIGHOST_INTERNAL_RUNTIME=1 \
+        KALIGHOST_PROFILE_FILE="$ACTIVE_PROFILE_FILE" \
+        PENTEST_CONTAINER="$PENTEST_CONTAINER" \
+        PENTEST_NETWORK="$PENTEST_NETWORK" \
+        PENTEST_USER="$PENTEST_USER" \
+        PENTEST_HOSTNAME="$PENTEST_HOSTNAME" \
+        USER_SHELL="$USER_SHELL" \
+        PENTEST_IMAGE="$PENTEST_IMAGE" \
+        WORKSPACE_DIR="$WORKSPACE_DIR" \
+        PENTEST_WIFI_BRIDGE_SCRIPT="$WIFI_BRIDGE_SCRIPT" \
+            pentest ${start_args[@]+"${start_args[@]}"}
+    done
 }
 
 cmd_renew() {
-    # shellcheck disable=SC1090
-    source "$PENTEST_SCRIPT"
+    _extract_positional_target
+    resolve_targets "multi_running" "Select running container(s) to renew DHCP:"
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        local target
+        for target in "${RESOLVED_TARGETS[@]}"; do
+            load_profile_config "$target"
+            tag_plan "[DRY-RUN] Would renew dynamic DHCP lease inside '${PENTEST_CONTAINER}' (network: ${PENTEST_NETWORK})."
+        done
+        return 0
+    fi
+
     if [[ "${EUID}" -ne 0 ]] && is_wireless_iface "${PARENT_IFACE:-$(detect_default_iface)}"; then
         sudo -v || return 1
     fi
-    run_with_spinner "Renewing dynamic DHCP lease inside ${PENTEST_CONTAINER}" pentest-renew
+
+    # shellcheck disable=SC1090
+    source "$PENTEST_SCRIPT"
+    local target renew_msg
+    for target in "${RESOLVED_TARGETS[@]}"; do
+        load_profile_config "$target"
+        renew_msg="Renewing dynamic DHCP lease inside ${PENTEST_CONTAINER}"
+        _KALIGHOST_INTERNAL_RUNTIME=1 \
+        KALIGHOST_PROFILE_FILE="$ACTIVE_PROFILE_FILE" \
+        PENTEST_WIFI_BRIDGE_SCRIPT="$WIFI_BRIDGE_SCRIPT" \
+            run_with_spinner "$renew_msg" pentest-renew
+    done
 }
 
 cmd_usb() {
     [[ -x "$USB_SCRIPT" ]] || die "USB passthrough helper not found or not executable: ${USB_SCRIPT}"
+    _extract_positional_target
+
+    local is_list_mode=0 arg
+    for arg in "${SUBCMD_ARGS[@]+"${SUBCMD_ARGS[@]}"}"; do
+        [[ "$arg" == "--list" || "$arg" == "-l" ]] && is_list_mode=1
+    done
+
+    local -a all_managed=()
+    local p cname
+    while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        cname="$(profile_container_name "$p")"
+        all_managed+=("$cname")
+    done < <(discover_managed_profiles)
+
+    if [[ "$is_list_mode" -eq 1 && -z "$TARGET_SELECTOR" ]]; then
+        # --list never prompts: prefer first running container, else first existing, else default
+        local picked=""
+        while IFS= read -r p; do
+            [[ -n "$p" ]] || continue
+            if [[ "$(profile_running_state "$p")" == "running" ]]; then
+                picked="$p"
+                break
+            fi
+            [[ -z "$picked" ]] && picked="$p"
+        done < <(discover_existing_profiles)
+        load_profile_config "${picked:-kalighost}"
+    else
+        resolve_targets "single_existing" "Select target container for USB / hardware passthrough:"
+        load_profile_config "${RESOLVED_TARGETS[0]}"
+    fi
+
     local -a usb_args=()
     [[ "$DRY_RUN" -eq 1 ]] && usb_args+=(--dry-run)
     [[ "$ASSUME_YES" -eq 1 ]] && usb_args+=(--yes)
@@ -1834,6 +2507,14 @@ cmd_usb() {
     if (( ${#SUBCMD_ARGS[@]} > 0 )); then
         usb_args+=("${SUBCMD_ARGS[@]}")
     fi
+
+    local managed_csv=""
+    if (( ${#all_managed[@]} > 0 )); then
+        managed_csv="$(IFS=,; printf '%s' "${all_managed[*]}")"
+    fi
+
+    KALIGHOST_PROFILE_FILE="$ACTIVE_PROFILE_FILE" \
+    KALIGHOST_MANAGED_CONTAINERS="$managed_csv" \
     PENTEST_USER="$PENTEST_USER" \
     PENTEST_CONTAINER="$PENTEST_CONTAINER" \
     PENTEST_NETWORK="$PENTEST_NETWORK" \
@@ -1842,9 +2523,75 @@ cmd_usb() {
 }
 
 # ------------------------------------------------------------------------------
-# Subcommand: status
+# Subcommand: status (shows all installed profiles without prompting)
 # ------------------------------------------------------------------------------
+_render_container_status_block() {
+    local profile="$1"
+    load_profile_config "$profile"
+
+    print_section "Container · ${PENTEST_CONTAINER} ($(distro_display_name "$BASE_DISTRO" "$AUR_HELPER"))"
+    if [[ -f "$ACTIVE_PROFILE_FILE" ]]; then
+        local p_mode
+        p_mode="$(stat -c '%a' "$ACTIVE_PROFILE_FILE" 2>/dev/null || printf '?')"
+        table_row "Profile config" "${C_GREEN}${ACTIVE_PROFILE_FILE}${C_RESET} (mode ${p_mode})"
+    else
+        table_row "Profile config" "${C_SLATE}legacy / defaults${C_RESET}"
+    fi
+    table_row "Container / Hostname" "${PENTEST_CONTAINER} / ${PENTEST_HOSTNAME}"
+    table_row "User / Shell" "${PENTEST_USER} / ${USER_SHELL}"
+    table_row "Image" "${PENTEST_IMAGE}"
+    table_row "Workspace dir" "$(format_workspace_label)"
+
+    if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+        tag_err "Docker daemon not reachable."
+        return 0
+    elif ! docker container inspect "$PENTEST_CONTAINER" >/dev/null 2>&1; then
+        table_row "Container state" "${C_YELLOW}not created${C_RESET}"
+        return 0
+    fi
+
+    local running state_label live_ip live_mac tun_info watcher_info
+    running="$(docker inspect -f '{{.State.Running}}' "$PENTEST_CONTAINER" 2>/dev/null || printf 'false')"
+    if [[ "$running" == "true" ]]; then
+        state_label="${C_GREEN}running${C_RESET}"
+        live_ip="$(docker exec "$PENTEST_CONTAINER" sh -c "ip -4 -o addr show dev eth0 scope global 2>/dev/null | awk '{print \$4}' | head -n1" 2>/dev/null || true)"
+        live_mac="$(docker inspect -f "{{with index .NetworkSettings.Networks \"${PENTEST_NETWORK}\"}}{{.MacAddress}}{{end}}" "$PENTEST_CONTAINER" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+        if [[ -z "$live_mac" ]]; then
+            live_mac="$(docker exec "$PENTEST_CONTAINER" cat /sys/class/net/eth0/address 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+        fi
+
+        if docker exec "$PENTEST_CONTAINER" ip link show dev tun0 >/dev/null 2>&1; then
+            local tun_ip
+            tun_ip="$(docker exec "$PENTEST_CONTAINER" sh -c "ip -4 -o addr show dev tun0 2>/dev/null | awk '{print \$4}' | head -n1" 2>/dev/null || true)"
+            tun_info="${C_GREEN}ACTIVE${C_RESET} (${tun_ip:-up})"
+        else
+            tun_info="${C_SLATE}inactive${C_RESET}"
+        fi
+
+        local wpid
+        wpid="$(docker exec -u root "$PENTEST_CONTAINER" sh -c 'cat /run/kalighost-dhcp-watch.pid 2>/dev/null || cat /run/kali-dhcp-watch.pid 2>/dev/null || true' 2>/dev/null || true)"
+        if [[ -n "$wpid" ]] && docker exec -u root "$PENTEST_CONTAINER" kill -0 "$wpid" >/dev/null 2>&1; then
+            watcher_info="${C_GREEN}running${C_RESET} (PID ${wpid})"
+        else
+            watcher_info="${C_YELLOW}stopped${C_RESET}"
+        fi
+    else
+        state_label="${C_YELLOW}stopped${C_RESET}"
+        live_ip="-"
+        live_mac="-"
+        tun_info="-"
+        watcher_info="-"
+    fi
+
+    table_row "Container state" "$state_label"
+    table_row "eth0 DHCP IPv4" "${live_ip:-none}"
+    table_row "eth0 MAC" "${live_mac:-unknown}"
+    table_row "VPN (tun0)" "$tun_info"
+    table_row "DHCP link watcher" "$watcher_info"
+}
+
 cmd_status() {
+    _extract_positional_target
     render_screen "Runtime Diagnostics"
 
     print_section "Active Configuration & Install"
@@ -1866,59 +2613,29 @@ cmd_status() {
     if [[ -f "$CONFIG_FILE" ]]; then
         local cfg_mode
         cfg_mode="$(stat -c '%a' "$CONFIG_FILE" 2>/dev/null || printf '?')"
-        table_row "Config file" "${C_GREEN}${CONFIG_FILE}${C_RESET} (mode ${cfg_mode})"
+        table_row "Global config" "${C_GREEN}${CONFIG_FILE}${C_RESET} (mode ${cfg_mode})"
     else
-        table_row "Config file" "${C_YELLOW}not created yet${C_RESET} (using defaults; run ./kalighost.sh setup)"
+        table_row "Global config" "${C_YELLOW}not created yet${C_RESET} (using defaults; run ./kalighost.sh setup)"
     fi
-    table_row "Container / Hostname" "${PENTEST_CONTAINER} / ${PENTEST_HOSTNAME}"
-    table_row "User / Shell" "${PENTEST_USER} / ${USER_SHELL}"
-    table_row "Network / Image" "${PENTEST_NETWORK} / ${PENTEST_IMAGE}"
-    table_row "Workspace dir" "$(format_workspace_label)"
+    table_row "Shared macvlan" "${PENTEST_NETWORK}"
 
-    print_section "Container & Networking"
-    if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
-        tag_err "Docker daemon not reachable."
-    elif ! docker container inspect "$PENTEST_CONTAINER" >/dev/null 2>&1; then
-        table_row "Container state" "${C_YELLOW}not created${C_RESET}"
+    local -a status_profiles=()
+    local p
+    if [[ -n "$TARGET_SELECTOR" ]]; then
+        status_profiles=("$(normalize_target_alias "$TARGET_SELECTOR")")
     else
-        local running state_label live_ip live_mac tun_info watcher_info
-        running="$(docker inspect -f '{{.State.Running}}' "$PENTEST_CONTAINER" 2>/dev/null || printf 'false')"
-        if [[ "$running" == "true" ]]; then
-            state_label="${C_GREEN}running${C_RESET}"
-            live_ip="$(docker exec "$PENTEST_CONTAINER" sh -c "ip -4 -o addr show dev eth0 scope global 2>/dev/null | awk '{print \$4}' | head -n1" 2>/dev/null || true)"
-            live_mac="$(docker inspect -f "{{with index .NetworkSettings.Networks \"${PENTEST_NETWORK}\"}}{{.MacAddress}}{{end}}" "$PENTEST_CONTAINER" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
-            if [[ -z "$live_mac" ]]; then
-                live_mac="$(docker exec "$PENTEST_CONTAINER" cat /sys/class/net/eth0/address 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
-            fi
+        while IFS= read -r p; do
+            [[ -n "$p" ]] && status_profiles+=("$p")
+        done < <(discover_managed_profiles)
+    fi
 
-            if docker exec "$PENTEST_CONTAINER" ip link show dev tun0 >/dev/null 2>&1; then
-                local tun_ip
-                tun_ip="$(docker exec "$PENTEST_CONTAINER" sh -c "ip -4 -o addr show dev tun0 2>/dev/null | awk '{print \$4}' | head -n1" 2>/dev/null || true)"
-                tun_info="${C_GREEN}ACTIVE${C_RESET} (${tun_ip:-up})"
-            else
-                tun_info="${C_SLATE}inactive${C_RESET}"
-            fi
-
-            local wpid
-            wpid="$(docker exec -u root "$PENTEST_CONTAINER" sh -c 'cat /run/kalighost-dhcp-watch.pid 2>/dev/null || cat /run/kali-dhcp-watch.pid 2>/dev/null || true' 2>/dev/null || true)"
-            if [[ -n "$wpid" ]] && docker exec -u root "$PENTEST_CONTAINER" kill -0 "$wpid" >/dev/null 2>&1; then
-                watcher_info="${C_GREEN}running${C_RESET} (PID ${wpid})"
-            else
-                watcher_info="${C_YELLOW}stopped${C_RESET}"
-            fi
-        else
-            state_label="${C_YELLOW}stopped${C_RESET}"
-            live_ip="-"
-            live_mac="-"
-            tun_info="-"
-            watcher_info="-"
-        fi
-
-        table_row "Container state" "$state_label"
-        table_row "eth0 DHCP IPv4" "${live_ip:-none}"
-        table_row "eth0 MAC" "${live_mac:-unknown}"
-        table_row "VPN (tun0)" "$tun_info"
-        table_row "DHCP link watcher" "$watcher_info"
+    if (( ${#status_profiles[@]} == 0 )); then
+        print_section "Containers"
+        table_row "Installed profiles" "${C_YELLOW}none yet${C_RESET} (run 'kalighost setup' for Kali or Arch + BlackArch)"
+    else
+        for p in "${status_profiles[@]}"; do
+            _render_container_status_block "$p"
+        done
     fi
 
     print_section "Host Parent Interface"
@@ -2007,17 +2724,40 @@ cmd_prune_macs() {
 }
 
 # ------------------------------------------------------------------------------
-# Subcommand: uninstall
+# Subcommand: uninstall (selective per-container vs full uninstall)
 # ------------------------------------------------------------------------------
 cmd_uninstall() {
+    _extract_positional_target
     render_screen "Uninstall"
+
+    local -a all_profiles=()
+    local p
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && all_profiles+=("$p")
+    done < <(discover_managed_profiles)
+
+    resolve_targets "multi_uninstall" "Select container(s) to uninstall:"
+
+    # Compute surviving profiles (not in RESOLVED_TARGETS)
+    local -a surviving_profiles=()
+    local t matched
+    for p in "${all_profiles[@]+"${all_profiles[@]}"}"; do
+        matched=0
+        for t in "${RESOLVED_TARGETS[@]+"${RESOLVED_TARGETS[@]}"}"; do
+            [[ "$p" == "$t" ]] && matched=1 && break
+        done
+        [[ "$matched" -eq 0 ]] && surviving_profiles+=("$p")
+    done
+
+    local is_selective=0
+    (( ${#surviving_profiles[@]} > 0 )) && is_selective=1
+
     print_section "Uninstall Plan"
 
-    local has_container=0 has_network=0
+    local has_network=0
     local has_legacy_container=0 has_legacy_dispatcher=0 has_legacy_config=0
-    docker container inspect "$PENTEST_CONTAINER" >/dev/null 2>&1 && has_container=1
     docker network inspect "$PENTEST_NETWORK" >/dev/null 2>&1 && has_network=1
-    if [[ "$PENTEST_CONTAINER" != "$LEGACY_CONTAINER_NAME" ]] && docker container inspect "$LEGACY_CONTAINER_NAME" >/dev/null 2>&1; then
+    if docker container inspect "$LEGACY_CONTAINER_NAME" >/dev/null 2>&1; then
         has_legacy_container=1
     fi
     [[ -f "$LEGACY_DISPATCHER" ]] && has_legacy_dispatcher=1
@@ -2030,19 +2770,35 @@ cmd_uninstall() {
     eff_iface="${eff_iface:-${PARENT_IFACE:-$(detect_default_iface)}}"
 
     tag_plan "Resources targeted for removal:"
-    table_row "Container" "${PENTEST_CONTAINER} ($([[ "$has_container" -eq 1 ]] && printf 'will stop & remove' || printf 'not found'))"
-    table_row "Docker network" "${PENTEST_NETWORK} ($([[ "$has_network" -eq 1 ]] && printf 'will remove' || printf 'not found'))"
-    table_row "wifi_bridge table" "remove container MAC only (shared table preserved for active VMs/containers)"
-    if [[ "$has_legacy_container" -eq 1 || "$has_legacy_dispatcher" -eq 1 || "$has_legacy_config" -eq 1 ]]; then
+    if (( ${#RESOLVED_TARGETS[@]} == 0 )); then
+        table_row "Containers" "none found"
+    else
+        for t in "${RESOLVED_TARGETS[@]}"; do
+            load_profile_config "$t"
+            local c_exists="not found"
+            docker container inspect "$PENTEST_CONTAINER" >/dev/null 2>&1 && c_exists="will stop & remove"
+            table_row "Container (${t})" "${PENTEST_CONTAINER} (${c_exists})"
+        done
+    fi
+
+    if [[ "$is_selective" -eq 1 ]]; then
+        table_row "Docker network" "${PENTEST_NETWORK} (${C_GREEN}preserved${C_RESET} — still needed by: ${surviving_profiles[*]})"
+    else
+        table_row "Docker network" "${PENTEST_NETWORK} ($([[ "$has_network" -eq 1 ]] && printf 'will remove if empty' || printf 'not found'))"
+    fi
+    table_row "wifi_bridge table" "remove targeted container MAC(s) only (shared table preserved)"
+
+    if [[ "$is_selective" -eq 0 ]] && [[ "$has_legacy_container" -eq 1 || "$has_legacy_dispatcher" -eq 1 || "$has_legacy_config" -eq 1 ]]; then
         local -a legacy_items=()
         [[ "$has_legacy_container" -eq 1 ]] && legacy_items+=("container:${LEGACY_CONTAINER_NAME}")
         [[ "$has_legacy_dispatcher" -eq 1 ]] && legacy_items+=("${LEGACY_DISPATCHER}")
         [[ "$has_legacy_config" -eq 1 ]] && legacy_items+=("${LEGACY_CONFIG_DIR}")
         table_row "Legacy residues" "${C_YELLOW}${legacy_items[*]}${C_RESET} (optional cleanup)"
     fi
-    local preserved_summary="image ${PENTEST_IMAGE} and ${QEMU_DISPATCHER}"
-    if [[ -n "$WORKSPACE_DIR" ]]; then
-        preserved_summary="image ${PENTEST_IMAGE}, ${WORKSPACE_DIR}, and ${QEMU_DISPATCHER}"
+
+    local preserved_summary="Docker image(s), workspace directories, and ${QEMU_DISPATCHER}"
+    if [[ "$is_selective" -eq 1 ]]; then
+        preserved_summary="sibling profile(s) [${surviving_profiles[*]}], ${PENTEST_NETWORK}, ${CONFIG_FILE}, CLI runtime, and ${QEMU_DISPATCHER}"
     fi
     table_row "Preserved untouched" "$preserved_summary"
 
@@ -2053,37 +2809,65 @@ cmd_uninstall() {
     fi
 
     printf '\n'
-    if ! confirm_menu "Remove container '${PENTEST_CONTAINER}' and network '${PENTEST_NETWORK}'?" "N"; then
+    local confirm_msg="Remove selected container(s) (${RESOLVED_TARGETS[*]:-none})?"
+    [[ "$is_selective" -eq 0 && "$has_network" -eq 1 ]] && confirm_msg="Remove container(s) (${RESOLVED_TARGETS[*]:-none}) and network '${PENTEST_NETWORK}'?"
+    if ! confirm_menu "$confirm_msg" "N"; then
         tag_info "Uninstall cancelled."
         return 0
     fi
 
-    local container_mac=""
-    if [[ "$has_container" -eq 1 ]]; then
-        if [[ "$(docker inspect -f '{{.State.Running}}' "$PENTEST_CONTAINER")" == "true" ]]; then
-            container_mac="$(docker inspect -f "{{with index .NetworkSettings.Networks \"${PENTEST_NETWORK}\"}}{{.MacAddress}}{{end}}" "$PENTEST_CONTAINER" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
-            if [[ -z "$container_mac" ]]; then
-                container_mac="$(docker exec "$PENTEST_CONTAINER" cat /sys/class/net/eth0/address 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+    for t in "${RESOLVED_TARGETS[@]+"${RESOLVED_TARGETS[@]}"}"; do
+        load_profile_config "$t"
+        local container_mac=""
+        if docker container inspect "$PENTEST_CONTAINER" >/dev/null 2>&1; then
+            if [[ "$(docker inspect -f '{{.State.Running}}' "$PENTEST_CONTAINER" 2>/dev/null || printf 'false')" == "true" ]]; then
+                container_mac="$(docker inspect -f "{{with index .NetworkSettings.Networks \"${PENTEST_NETWORK}\"}}{{.MacAddress}}{{end}}" "$PENTEST_CONTAINER" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+                if [[ -z "$container_mac" ]]; then
+                    container_mac="$(docker exec "$PENTEST_CONTAINER" cat /sys/class/net/eth0/address 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+                fi
+                # shellcheck disable=SC1090
+                source "$PENTEST_SCRIPT"
+                _KALIGHOST_INTERNAL_RUNTIME=1 \
+                KALIGHOST_PROFILE_FILE="$ACTIVE_PROFILE_FILE" \
+                PENTEST_CONTAINER="$PENTEST_CONTAINER" \
+                PENTEST_NETWORK="$PENTEST_NETWORK" \
+                PENTEST_USER="$PENTEST_USER" \
+                PENTEST_WIFI_BRIDGE_SCRIPT="$WIFI_BRIDGE_SCRIPT" \
+                    pentest-stop || true
             fi
-            # shellcheck disable=SC1090
-            source "$PENTEST_SCRIPT"
-            pentest-stop || true
+            run_with_spinner "Removing container ${PENTEST_CONTAINER}" docker rm -f "$PENTEST_CONTAINER"
         fi
-        run_with_spinner "Removing container ${PENTEST_CONTAINER}" docker rm -f "$PENTEST_CONTAINER"
+
+        if [[ -n "$container_mac" ]] && is_wireless_iface "$eff_iface"; then
+            run_root "$WIFI_BRIDGE_SCRIPT" del-mac "$container_mac" || true
+        fi
+
+        if [[ -f "$ACTIVE_PROFILE_FILE" ]]; then
+            if confirm_menu "Also remove profile config ${ACTIVE_PROFILE_FILE}?" "N"; then
+                rm -f "$ACTIVE_PROFILE_FILE"
+                rmdir "$PROFILES_DIR" 2>/dev/null || true
+                tag_ok "Removed ${ACTIVE_PROFILE_FILE}"
+            else
+                tag_info "Kept ${ACTIVE_PROFILE_FILE}"
+            fi
+        fi
+    done
+
+    if [[ "$is_selective" -eq 0 && "$has_network" -eq 1 ]]; then
+        local remaining_attached
+        remaining_attached="$(docker ps -a --filter "network=${PENTEST_NETWORK}" --format '{{.Names}}' 2>/dev/null || true)"
+        if [[ -n "$remaining_attached" ]]; then
+            tag_warn "Preserving Docker network '${PENTEST_NETWORK}' because container(s) remain attached: $(printf '%s' "$remaining_attached" | tr '\n' ' ')"
+        else
+            run_with_spinner "Removing Docker network ${PENTEST_NETWORK}" docker network rm "$PENTEST_NETWORK"
+        fi
     fi
 
-    if [[ -n "$container_mac" ]] && is_wireless_iface "$eff_iface"; then
-        run_root "$WIFI_BRIDGE_SCRIPT" del-mac "$container_mac" || true
-    fi
-
-    if [[ "$has_network" -eq 1 ]]; then
-        run_with_spinner "Removing Docker network ${PENTEST_NETWORK}" docker network rm "$PENTEST_NETWORK"
-    fi
-
-    if [[ -f "$CONFIG_FILE" ]]; then
+    if [[ "$is_selective" -eq 0 && -f "$CONFIG_FILE" ]]; then
         printf '\n'
-        if confirm_menu "Also remove configuration file ${CONFIG_FILE}?" "N"; then
+        if confirm_menu "Also remove global configuration file ${CONFIG_FILE}?" "N"; then
             rm -f "$CONFIG_FILE"
+            rmdir "$PROFILES_DIR" 2>/dev/null || true
             rmdir "$CONFIG_DIR" 2>/dev/null || true
             tag_ok "Removed ${CONFIG_FILE}"
         else
@@ -2091,7 +2875,7 @@ cmd_uninstall() {
         fi
     fi
 
-    if [[ "$has_legacy_container" -eq 1 || "$has_legacy_dispatcher" -eq 1 || "$has_legacy_config" -eq 1 ]]; then
+    if [[ "$is_selective" -eq 0 ]] && [[ "$has_legacy_container" -eq 1 || "$has_legacy_dispatcher" -eq 1 || "$has_legacy_config" -eq 1 ]]; then
         printf '\n'
         if confirm_menu "Clean up detected legacy residues (${LEGACY_CONTAINER_NAME} / old dispatcher / old config)?" "N"; then
             if [[ "$has_legacy_container" -eq 1 ]]; then
@@ -2108,7 +2892,11 @@ cmd_uninstall() {
         fi
     fi
 
-    tag_ok "Uninstall completed (shared wifi_bridge and bridgeqemu preserved)."
+    if [[ "$is_selective" -eq 1 ]]; then
+        tag_ok "Selective uninstall completed (surviving profiles: ${surviving_profiles[*]}; shared network and wifi_bridge preserved)."
+    else
+        tag_ok "Uninstall completed (shared wifi_bridge and bridgeqemu preserved)."
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -2117,6 +2905,20 @@ cmd_uninstall() {
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            -t|--target|--profile)
+                [[ $# -ge 2 ]] || die "$1 requires a target name (e.g. kalighost or ghostrider)."
+                TARGET_SELECTOR="$2"
+                shift 2
+                ;;
+            --all)
+                TARGET_ALL=1
+                shift
+                ;;
+            --aur-helper)
+                [[ $# -ge 2 ]] || die "--aur-helper requires a value (yay, paru, or none)."
+                CLI_AUR_HELPER="$2"
+                shift 2
+                ;;
             --dry-run)
                 DRY_RUN=1
                 shift
