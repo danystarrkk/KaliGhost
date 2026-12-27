@@ -1,5 +1,8 @@
 FROM docker.io/kalilinux/kali-rolling:latest
 
+LABEL org.kalighost.distro="kali" \
+      org.kalighost.aur_helper="none"
+
 ARG DEBIAN_FRONTEND=noninteractive
 ARG USERNAME=user
 ARG USER_SHELL=/bin/zsh
