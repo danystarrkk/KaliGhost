@@ -4,8 +4,22 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-_load_kalighost_env() {
-    local cfg="${KALIGHOST_CONFIG_FILE:-${HOME}/.config/kalighost/env}"
+_CLI_BASE_DISTRO="${BASE_DISTRO:-}"
+_CLI_AUR_HELPER="${AUR_HELPER:-}"
+_CLI_KALIGHOST_PROFILE="${KALIGHOST_PROFILE:-}"
+_CLI_PENTEST_USER="${PENTEST_USER:-}"
+_CLI_USER_SHELL="${USER_SHELL:-}"
+_CLI_PENTEST_CONTAINER="${PENTEST_CONTAINER:-}"
+_CLI_PENTEST_HOSTNAME="${PENTEST_HOSTNAME:-}"
+_CLI_PENTEST_NETWORK="${PENTEST_NETWORK:-}"
+_CLI_PENTEST_IMAGE="${PENTEST_IMAGE:-}"
+_CLI_WORKSPACE_DIR="${WORKSPACE_DIR:-}"
+_CLI_WORKSPACE_DIR_SET=0
+[[ -n "${WORKSPACE_DIR+x}" ]] && _CLI_WORKSPACE_DIR_SET=1
+_CLI_PARENT_IFACE="${PARENT_IFACE:-}"
+
+_load_kalighost_env_file() {
+    local cfg="$1"
     [[ -r "$cfg" ]] || return 0
     local line key val
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -18,34 +32,71 @@ _load_kalighost_env() {
         val="${val#\'}"
         val="${val%\'}"
         case "$key" in
-            PENTEST_USER)      if [[ -z "${PENTEST_USER:-}" ]]; then PENTEST_USER="$val"; fi ;;
-            USER_SHELL)        if [[ -z "${USER_SHELL:-}" ]]; then USER_SHELL="$val"; fi ;;
-            PENTEST_CONTAINER) if [[ -z "${PENTEST_CONTAINER:-}" ]]; then PENTEST_CONTAINER="$val"; fi ;;
-            PENTEST_HOSTNAME)  if [[ -z "${PENTEST_HOSTNAME:-}" ]]; then PENTEST_HOSTNAME="$val"; fi ;;
-            PENTEST_NETWORK)   if [[ -z "${PENTEST_NETWORK:-}" ]]; then PENTEST_NETWORK="$val"; fi ;;
-            PENTEST_IMAGE)     if [[ -z "${PENTEST_IMAGE:-}" ]]; then PENTEST_IMAGE="$val"; fi ;;
-            WORKSPACE_DIR)     if [[ -z "${WORKSPACE_DIR+x}" ]]; then WORKSPACE_DIR="$val"; fi ;;
-            PARENT_IFACE)      if [[ -z "${PARENT_IFACE:-}" ]]; then PARENT_IFACE="$val"; fi ;;
+            BASE_DISTRO)       if [[ -z "$_CLI_BASE_DISTRO" && -z "${BASE_DISTRO:-}" ]]; then BASE_DISTRO="$val"; fi ;;
+            AUR_HELPER)        if [[ -z "$_CLI_AUR_HELPER" && -z "${AUR_HELPER:-}" ]]; then AUR_HELPER="$val"; fi ;;
+            PENTEST_USER)      if [[ -z "$_CLI_PENTEST_USER" && -z "${PENTEST_USER:-}" ]]; then PENTEST_USER="$val"; fi ;;
+            USER_SHELL)        if [[ -z "$_CLI_USER_SHELL" && -z "${USER_SHELL:-}" ]]; then USER_SHELL="$val"; fi ;;
+            PENTEST_CONTAINER) if [[ -z "$_CLI_PENTEST_CONTAINER" && -z "${PENTEST_CONTAINER:-}" ]]; then PENTEST_CONTAINER="$val"; fi ;;
+            PENTEST_HOSTNAME)  if [[ -z "$_CLI_PENTEST_HOSTNAME" && -z "${PENTEST_HOSTNAME:-}" ]]; then PENTEST_HOSTNAME="$val"; fi ;;
+            PENTEST_NETWORK)   if [[ -z "$_CLI_PENTEST_NETWORK" && -z "${PENTEST_NETWORK:-}" ]]; then PENTEST_NETWORK="$val"; fi ;;
+            PENTEST_IMAGE)     if [[ -z "$_CLI_PENTEST_IMAGE" && -z "${PENTEST_IMAGE:-}" ]]; then PENTEST_IMAGE="$val"; fi ;;
+            WORKSPACE_DIR)     if [[ "$_CLI_WORKSPACE_DIR_SET" -eq 0 && -z "${WORKSPACE_DIR+x}" ]]; then WORKSPACE_DIR="$val"; fi ;;
+            PARENT_IFACE)      if [[ -z "$_CLI_PARENT_IFACE" && -z "${PARENT_IFACE:-}" ]]; then PARENT_IFACE="$val"; fi ;;
         esac
     done < "$cfg"
 }
 
+_load_kalighost_env() {
+    local cfg_dir="${KALIGHOST_CONFIG_DIR:-${HOME}/.config/kalighost}"
+    local global_cfg="${KALIGHOST_CONFIG_FILE:-${cfg_dir}/env}"
+    local profile_cfg="${KALIGHOST_PROFILE_FILE:-}"
+    if [[ -z "$profile_cfg" && -n "${_CLI_KALIGHOST_PROFILE}" ]]; then
+        profile_cfg="${cfg_dir}/profiles/${_CLI_KALIGHOST_PROFILE}.env"
+    fi
+    if [[ -n "$profile_cfg" ]]; then
+        _load_kalighost_env_file "$profile_cfg"
+    fi
+    _load_kalighost_env_file "$global_cfg"
+}
+
 _load_kalighost_env
 
-PENTEST_IMAGE="${PENTEST_IMAGE:-kalighost}"
-PENTEST_CONTAINER="${PENTEST_CONTAINER:-kalighost}"
-PENTEST_NETWORK="${PENTEST_NETWORK:-kalighost-macvlan}"
-PENTEST_USER="${PENTEST_USER:-user}"
-USER_SHELL="${USER_SHELL:-${PENTEST_SHELL:-/bin/zsh}}"
-PENTEST_SHELL="${USER_SHELL}"
-PENTEST_HOSTNAME="${PENTEST_HOSTNAME:-kalighost}"
-PENTEST_SHM_SIZE="${PENTEST_SHM_SIZE:-2g}"
-WORKSPACE_DIR="${WORKSPACE_DIR:-${PENTEST_WORKSPACE:-}}"
-PENTEST_WORKSPACE="${WORKSPACE_DIR}"
-PENTEST_ENABLE_USB="${PENTEST_ENABLE_USB:-0}"
-PENTEST_DNS="${PENTEST_DNS:-}"
+_normalize_profile_defaults() {
+    BASE_DISTRO="${BASE_DISTRO:-kali}"
+    case "$BASE_DISTRO" in
+        kali|arch) ;;
+        *) die "Unsupported BASE_DISTRO '${BASE_DISTRO}' (expected: kali or arch)." ;;
+    esac
 
-PARENT_IFACE="${PARENT_IFACE:-}"
+    local default_name="kalighost"
+    if [[ "$BASE_DISTRO" == "arch" ]]; then
+        default_name="ghostrider"
+        AUR_HELPER="${AUR_HELPER:-yay}"
+        case "$AUR_HELPER" in
+            yay|paru|none) ;;
+            *) die "Unsupported AUR_HELPER '${AUR_HELPER}' (expected: yay, paru, or none)." ;;
+        esac
+        TARGET_DOCKERFILE="${REPO_DIR}/Dockerfile.arch"
+    else
+        AUR_HELPER="none"
+        TARGET_DOCKERFILE="${REPO_DIR}/Dockerfile"
+    fi
+
+    PENTEST_IMAGE="${PENTEST_IMAGE:-${default_name}}"
+    PENTEST_CONTAINER="${PENTEST_CONTAINER:-${default_name}}"
+    PENTEST_NETWORK="${PENTEST_NETWORK:-kalighost-macvlan}"
+    PENTEST_USER="${PENTEST_USER:-user}"
+    USER_SHELL="${USER_SHELL:-${PENTEST_SHELL:-/bin/zsh}}"
+    PENTEST_SHELL="${USER_SHELL}"
+    PENTEST_HOSTNAME="${PENTEST_HOSTNAME:-${default_name}}"
+    PENTEST_SHM_SIZE="${PENTEST_SHM_SIZE:-2g}"
+    WORKSPACE_DIR="${WORKSPACE_DIR:-${PENTEST_WORKSPACE:-}}"
+    PENTEST_WORKSPACE="${WORKSPACE_DIR}"
+    PENTEST_ENABLE_USB="${PENTEST_ENABLE_USB:-0}"
+    PENTEST_DNS="${PENTEST_DNS:-}"
+    PARENT_IFACE="${PARENT_IFACE:-}"
+}
+
 MACVLAN_DUMMY_SUBNET="${MACVLAN_DUMMY_SUBNET:-198.18.250.0/24}"
 MACVLAN_DUMMY_GATEWAY="${MACVLAN_DUMMY_GATEWAY:-198.18.250.1}"
 
@@ -54,17 +105,21 @@ RECREATE_NETWORK=0
 RECREATE_CONTAINER=0
 DRY_RUN=0
 ASSUME_YES=0
+IMAGE_MISMATCH_NOTE=""
 
 usage() {
     cat <<'EOF'
 Usage: scripts/init.sh [options]
 
-Build the Kali image (if needed), create a subnet-independent Docker macvlan
-network (--ipam-driver=null with automatic dummy-subnet fallback) bound to the
-active parent interface, and create the persistent kalighost container so it
-acquires a real dynamic IPv4 lease via DHCP from the LAN router.
+Build the Kali (kalighost) or Arch Linux + BlackArch (ghostrider) image (if
+needed), create a subnet-independent Docker macvlan network (--ipam-driver=null
+with automatic dummy-subnet fallback) bound to the active parent interface, and
+create the persistent container so it acquires a real dynamic IPv4 lease via
+DHCP from the LAN router.
 
 Options:
+  --distro <kali|arch> Select base distribution (default: kali).
+  --aur-helper <h>     AUR helper for Arch builds: yay, paru, or none (default: yay).
   --dry-run            Inspect host interface, dependencies, and existing Docker
                        resources, and print the planned actions without applying
                        any changes.
@@ -72,20 +127,22 @@ Options:
   --build              Force rebuilding the Docker image.
   --recreate-network   Recreate the macvlan network for the current interface
                        (or migrate from static IPAM to dynamic DHCP) and
-                       reconnect the existing container without deleting it.
+                       reconnect all existing containers without deleting them.
   --recreate           Remove and recreate the container (and network if needed).
   -h, --help           Show this help message.
 
 Environment overrides:
+  BASE_DISTRO          Base distro: kali or arch (default: kali)
+  AUR_HELPER           AUR helper for Arch: yay, paru, or none (default: yay)
   PARENT_IFACE         Parent network interface (default: active IPv4 default route)
   MACVLAN_DUMMY_SUBNET Non-routable fallback subnet if Docker rejects --ipam-driver=null
                        (default: 198.18.250.0/24; flushed before DHCP on startup)
-  PENTEST_IMAGE        Docker image name (default: kalighost)
-  PENTEST_CONTAINER    Container name (default: kalighost)
+  PENTEST_IMAGE        Docker image name (default: kalighost or ghostrider)
+  PENTEST_CONTAINER    Container name (default: kalighost or ghostrider)
   PENTEST_NETWORK      Docker macvlan network name (default: kalighost-macvlan)
   PENTEST_USER         Container username (default: user)
   USER_SHELL           Container login shell (default: /bin/zsh)
-  PENTEST_HOSTNAME     Container hostname (default: kalighost)
+  PENTEST_HOSTNAME     Container hostname (default: kalighost or ghostrider)
   WORKSPACE_DIR        Optional host directory mounted at /home/<user>/workspace
   PENTEST_ENABLE_USB   Set to 1 to pass /dev/bus/usb into the container (default: 0)
   PENTEST_DNS          Optional space-separated fallback DNS servers for the container
@@ -268,6 +325,7 @@ inspect_and_plan() {
     PLAN_NET_ACTION="create"
     PLAN_CONTAINER_ACTION="create"
     PLAN_BLOCKER=""
+    IMAGE_MISMATCH_NOTE=""
 
     EXISTING_NET_PARENT=""
     EXISTING_NET_IPAM=""
@@ -279,6 +337,16 @@ inspect_and_plan() {
             PLAN_IMAGE_ACTION="rebuild"
         else
             PLAN_IMAGE_ACTION="build"
+        fi
+    else
+        local img_distro img_aur
+        img_distro="$(docker image inspect -f '{{index .Config.Labels "org.kalighost.distro"}}' "$PENTEST_IMAGE" 2>/dev/null || true)"
+        img_aur="$(docker image inspect -f '{{index .Config.Labels "org.kalighost.aur_helper"}}' "$PENTEST_IMAGE" 2>/dev/null || true)"
+        [[ -z "$img_distro" ]] && img_distro="kali"
+        [[ -z "$img_aur" ]] && img_aur="none"
+        if [[ "$img_distro" != "$BASE_DISTRO" ]] || [[ "$BASE_DISTRO" == "arch" && "$img_aur" != "$AUR_HELPER" ]]; then
+            PLAN_IMAGE_ACTION="rebuild"
+            IMAGE_MISMATCH_NOTE="label mismatch: existing=${img_distro}/${img_aur}, desired=${BASE_DISTRO}/${AUR_HELPER}"
         fi
     fi
 
@@ -315,7 +383,7 @@ inspect_and_plan() {
     fi
 
     if docker container inspect "$PENTEST_CONTAINER" >/dev/null 2>&1; then
-        if [[ "$RECREATE_CONTAINER" -eq 1 ]]; then
+        if [[ "$RECREATE_CONTAINER" -eq 1 || -n "$IMAGE_MISMATCH_NOTE" ]]; then
             PLAN_CONTAINER_ACTION="recreate"
         else
             PLAN_CONTAINER_ACTION="reuse"
@@ -330,6 +398,13 @@ inspect_and_plan() {
     fi
 
     printf '\n[PLAN] KaliGhost initialization summary:\n'
+    printf '  Base profile:\n'
+    if [[ "$BASE_DISTRO" == "arch" ]]; then
+        printf '    - Base distro      : Arch Linux + BlackArch (AUR helper: %s)\n' "$AUR_HELPER"
+    else
+        printf '    - Base distro      : Kali Linux (kali-rolling)\n'
+    fi
+    printf '    - Dockerfile       : %s\n' "$TARGET_DOCKERFILE"
     printf '  Host interface & IP addressing:\n'
     printf '    - Parent interface : %s (%s)\n' "$PARENT_IFACE" "$(is_wireless_iface "$PARENT_IFACE" && printf 'wireless -> uses nftables wifi_bridge' || printf 'wired')"
     printf '    - Current host IP  : %s\n' "${HOST_IP:-none}"
@@ -337,7 +412,7 @@ inspect_and_plan() {
     printf '    - LAN coupling     : none (Wi-Fi roaming renews DHCP without recreating network/container)\n'
 
     printf '  Existing resources & planned actions:\n'
-    printf '    - Image (%s)     : %s\n' "$PENTEST_IMAGE" "$PLAN_IMAGE_ACTION"
+    printf '    - Image (%s)     : %s%s\n' "$PENTEST_IMAGE" "$PLAN_IMAGE_ACTION" "${IMAGE_MISMATCH_NOTE:+ (${IMAGE_MISMATCH_NOTE})}"
     printf '    - Network (%s)   : %s' "$PENTEST_NETWORK" "$PLAN_NET_ACTION"
     if [[ -n "$EXISTING_NET_PARENT" ]]; then
         printf ' (existing parent=%s, ipam=%s%s)' \
@@ -384,13 +459,21 @@ build_image_if_needed() {
         return 0
     fi
 
-    printf '[+] Building Docker image %s...\n' "$PENTEST_IMAGE"
+    [[ -f "$TARGET_DOCKERFILE" ]] || die "Dockerfile not found: ${TARGET_DOCKERFILE}"
+
+    printf '[+] Building Docker image %s (%s via %s)...\n' \
+        "$PENTEST_IMAGE" "$BASE_DISTRO" "$(basename "$TARGET_DOCKERFILE")"
     local -a build_args=(
+        -f "$TARGET_DOCKERFILE"
         --build-arg "USERNAME=${PENTEST_USER}"
         --build-arg "USER_SHELL=${PENTEST_SHELL}"
         --build-arg "USER_UID=$(id -u)"
         --build-arg "USER_GID=$(id -g)"
     )
+
+    if [[ "$BASE_DISTRO" == "arch" ]]; then
+        build_args+=(--build-arg "AUR_HELPER=${AUR_HELPER}")
+    fi
 
     docker build "${build_args[@]}" -t "$PENTEST_IMAGE" "$REPO_DIR"
 }
@@ -430,24 +513,36 @@ ensure_network() {
 
     if [[ "$PLAN_NET_ACTION" == "recreate" ]]; then
         printf '[+] Recreating macvlan network %s...\n' "$PENTEST_NETWORK"
-        local was_running=0
-        if docker container inspect "$PENTEST_CONTAINER" >/dev/null 2>&1; then
-            if [[ "$(docker inspect -f '{{.State.Running}}' "$PENTEST_CONTAINER")" == "true" ]]; then
-                was_running=1
-                docker stop "$PENTEST_CONTAINER" >/dev/null
+        local -a attached_containers=()
+        local -a stopped_containers=()
+        local cname
+        while IFS= read -r cname; do
+            [[ -n "$cname" ]] && attached_containers+=("$cname")
+        done < <(docker ps -a --filter "network=${PENTEST_NETWORK}" --format '{{.Names}}' 2>/dev/null || true)
+
+        for cname in "${attached_containers[@]}"; do
+            if [[ "$(docker inspect -f '{{.State.Running}}' "$cname" 2>/dev/null || printf 'false')" == "true" ]]; then
+                stopped_containers+=("$cname")
+                docker stop "$cname" >/dev/null
             fi
-            docker network disconnect "$PENTEST_NETWORK" "$PENTEST_CONTAINER" >/dev/null 2>&1 || true
-        fi
+            docker network disconnect "$PENTEST_NETWORK" "$cname" >/dev/null 2>&1 || true
+        done
 
         docker network rm "$PENTEST_NETWORK" >/dev/null
         create_macvlan_network
 
-        if docker container inspect "$PENTEST_CONTAINER" >/dev/null 2>&1 && [[ "$PLAN_CONTAINER_ACTION" == "reuse" ]]; then
-            docker network connect "$PENTEST_NETWORK" "$PENTEST_CONTAINER" >/dev/null
-            printf '[+] Reconnected container %s to %s.\n' "$PENTEST_CONTAINER" "$PENTEST_NETWORK"
-            if [[ "$was_running" -eq 1 ]]; then
-                info "Container ${PENTEST_CONTAINER} was stopped during network update; run 'pentest' to start it."
+        for cname in "${attached_containers[@]}"; do
+            if [[ "$cname" == "$PENTEST_CONTAINER" && "$PLAN_CONTAINER_ACTION" == "recreate" ]]; then
+                continue
             fi
+            if docker container inspect "$cname" >/dev/null 2>&1; then
+                docker network connect "$PENTEST_NETWORK" "$cname" >/dev/null
+                printf '[+] Reconnected container %s to %s.\n' "$cname" "$PENTEST_NETWORK"
+            fi
+        done
+
+        if (( ${#stopped_containers[@]} > 0 )); then
+            info "Container(s) stopped during network update: ${stopped_containers[*]}; run 'pentest' to start them again."
         fi
         return 0
     fi
@@ -491,6 +586,10 @@ ensure_container() {
         --name "$PENTEST_CONTAINER"
         --hostname "$PENTEST_HOSTNAME"
         --network "$PENTEST_NETWORK"
+        --label "org.kalighost.managed=true"
+        --label "org.kalighost.distro=${BASE_DISTRO}"
+        --label "org.kalighost.profile=${KALIGHOST_PROFILE:-$PENTEST_CONTAINER}"
+        --ulimit "nofile=1024:524288"
     )
 
     if selinux_is_active; then
@@ -550,6 +649,18 @@ ensure_container() {
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --distro)
+                [[ $# -ge 2 ]] || die "--distro requires an argument (kali or arch)."
+                BASE_DISTRO="$2"
+                _CLI_BASE_DISTRO="$2"
+                shift 2
+                ;;
+            --aur-helper)
+                [[ $# -ge 2 ]] || die "--aur-helper requires an argument (yay, paru, or none)."
+                AUR_HELPER="$2"
+                _CLI_AUR_HELPER="$2"
+                shift 2
+                ;;
             --dry-run)
                 DRY_RUN=1
                 shift
@@ -583,6 +694,7 @@ parse_args() {
 
 main() {
     parse_args "$@"
+    _normalize_profile_defaults
     preflight_deps
     detect_network_params
     inspect_and_plan

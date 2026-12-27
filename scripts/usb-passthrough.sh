@@ -16,8 +16,8 @@ _CLI_PENTEST_CONTAINER="${PENTEST_CONTAINER:-}"
 _CLI_PENTEST_NETWORK="${PENTEST_NETWORK:-}"
 _CLI_PARENT_IFACE="${PARENT_IFACE:-}"
 
-_load_kalighost_env() {
-    local cfg="${KALIGHOST_CONFIG_FILE:-${HOME}/.config/kalighost/env}"
+_load_kalighost_env_file() {
+    local cfg="$1"
     [[ -r "$cfg" ]] || return 0
     local line key val
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -30,12 +30,20 @@ _load_kalighost_env() {
         val="${val#\'}"
         val="${val%\'}"
         case "$key" in
-            PENTEST_USER)      if [[ -z "$_CLI_PENTEST_USER" ]]; then PENTEST_USER="$val"; fi ;;
-            PENTEST_CONTAINER) if [[ -z "$_CLI_PENTEST_CONTAINER" ]]; then PENTEST_CONTAINER="$val"; fi ;;
-            PENTEST_NETWORK)   if [[ -z "$_CLI_PENTEST_NETWORK" ]]; then PENTEST_NETWORK="$val"; fi ;;
-            PARENT_IFACE)      if [[ -z "$_CLI_PARENT_IFACE" ]]; then PARENT_IFACE="$val"; fi ;;
+            PENTEST_USER)      if [[ -z "$_CLI_PENTEST_USER" && -z "${PENTEST_USER:-}" ]]; then PENTEST_USER="$val"; fi ;;
+            PENTEST_CONTAINER) if [[ -z "$_CLI_PENTEST_CONTAINER" && -z "${PENTEST_CONTAINER:-}" ]]; then PENTEST_CONTAINER="$val"; fi ;;
+            PENTEST_NETWORK)   if [[ -z "$_CLI_PENTEST_NETWORK" && -z "${PENTEST_NETWORK:-}" ]]; then PENTEST_NETWORK="$val"; fi ;;
+            PARENT_IFACE)      if [[ -z "$_CLI_PARENT_IFACE" && -z "${PARENT_IFACE:-}" ]]; then PARENT_IFACE="$val"; fi ;;
         esac
     done < "$cfg"
+}
+
+_load_kalighost_env() {
+    local cfg_dir="${KALIGHOST_CONFIG_DIR:-${HOME}/.config/kalighost}"
+    if [[ -n "${KALIGHOST_PROFILE_FILE:-}" ]]; then
+        _load_kalighost_env_file "${KALIGHOST_PROFILE_FILE}"
+    fi
+    _load_kalighost_env_file "${KALIGHOST_CONFIG_FILE:-${cfg_dir}/env}"
 }
 
 _load_kalighost_env
@@ -44,8 +52,11 @@ PENTEST_USER="${_CLI_PENTEST_USER:-${PENTEST_USER:-user}}"
 PENTEST_CONTAINER="${_CLI_PENTEST_CONTAINER:-${PENTEST_CONTAINER:-kalighost}}"
 PENTEST_NETWORK="${_CLI_PENTEST_NETWORK:-${PENTEST_NETWORK:-kalighost-macvlan}}"
 PARENT_IFACE="${_CLI_PARENT_IFACE:-${PARENT_IFACE:-}}"
+KALIGHOST_MANAGED_CONTAINERS="${KALIGHOST_MANAGED_CONTAINERS:-}"
 
 readonly ATTACHED_STATE_FILE="/run/kalighost-usb-attached"
+SIBLING_OWNED_DEVS=()
+SIBLING_ATT_LABELS=()
 
 # CLI flags
 LIST_ONLY=0
@@ -713,6 +724,100 @@ resolve_usb_sysfs_dir() {
 }
 
 # ------------------------------------------------------------------------------
+# Cross-Container Ownership Discovery (prevent double-attach across siblings)
+# ------------------------------------------------------------------------------
+discover_sibling_owned_devices() {
+    SIBLING_OWNED_DEVS=()
+    SIBLING_ATT_LABELS=()
+
+    command -v docker >/dev/null 2>&1 || return 0
+    docker info >/dev/null 2>&1 || return 0
+
+    local -a siblings=()
+    local cname
+    while IFS= read -r cname; do
+        [[ -z "$cname" || "$cname" == "$PENTEST_CONTAINER" ]] && continue
+        if [[ "$(docker inspect -f '{{.State.Running}}' "$cname" 2>/dev/null || true)" == "true" ]]; then
+            siblings+=("$cname")
+        fi
+    done < <(
+        {
+            docker ps --filter "label=org.kalighost.managed=true" --format '{{.Names}}' 2>/dev/null || true
+            docker ps --filter "network=${PENTEST_NETWORK}" --format '{{.Names}}' 2>/dev/null || true
+            printf '%s\n' kalighost ghostrider
+            if [[ -n "${KALIGHOST_MANAGED_CONTAINERS:-}" ]]; then
+                printf '%s\n' "${KALIGHOST_MANAGED_CONTAINERS}" | tr ', ' '\n'
+            fi
+        } | sed '/^$/d' | sort -u
+    )
+
+    local sib line ifname phy_name stype spath smaj sdesc cdev
+    for sib in "${siblings[@]}"; do
+        local -a sib_seen_phys=()
+        # shellcheck disable=SC2016
+        while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            ifname="${line%% *}"
+            phy_name="${line#* }"
+            [[ -n "$phy_name" ]] || continue
+            if (( ${#sib_seen_phys[@]} > 0 )) && _array_contains "$phy_name" "${sib_seen_phys[@]}"; then
+                continue
+            fi
+            sib_seen_phys+=("$phy_name")
+            SIBLING_ATT_LABELS+=("$(printf '[Wi-Fi]  %-14s (%s) owned by %s' "$ifname" "$phy_name" "$sib")")
+        done < <(docker exec "$sib" sh -c '
+            for d in /sys/class/net/*; do
+                [ -e "$d/phy80211" ] || continue
+                ifn="$(basename "$d")"
+                phy="$(cat "$d/phy80211/name" 2>/dev/null || basename "$(readlink -f "$d/phy80211" 2>/dev/null)" 2>/dev/null || true)"
+                [ -n "$phy" ] && printf "%s %s\n" "$ifn" "$phy"
+            done
+        ' 2>/dev/null || true)
+
+        local -a sib_seen_devs=()
+        while IFS='|' read -r stype spath smaj sdesc; do
+            [[ -n "$stype" && -n "$spath" ]] || continue
+            if docker exec "$sib" test -c "$spath" >/dev/null 2>&1; then
+                sib_seen_devs+=("$spath")
+                SIBLING_OWNED_DEVS+=("${spath}|${sib}")
+                local badge="[USB]   "
+                [[ "$stype" == "serial" ]] && badge="[Serial]"
+                SIBLING_ATT_LABELS+=("$(printf '%s %-22s (%s) %s [owned by %s]' "$badge" "$spath" "${smaj:-char}" "${sdesc:-}" "$sib")")
+            fi
+        done < <(docker exec "$sib" cat "$ATTACHED_STATE_FILE" 2>/dev/null || true)
+
+        # shellcheck disable=SC2016
+        while IFS= read -r cdev; do
+            [[ -n "$cdev" ]] || continue
+            if (( ${#sib_seen_devs[@]} > 0 )) && _array_contains "$cdev" "${sib_seen_devs[@]}"; then
+                continue
+            fi
+            sib_seen_devs+=("$cdev")
+            SIBLING_OWNED_DEVS+=("${cdev}|${sib}")
+            SIBLING_ATT_LABELS+=("$(printf '[Serial] %-22s [owned by %s]' "$cdev" "$sib")")
+        done < <(docker exec "$sib" sh -c '
+            for d in /dev/ttyUSB* /dev/ttyACM*; do
+                [ -c "$d" ] && printf "%s\n" "$d"
+            done
+        ' 2>/dev/null || true)
+    done
+}
+
+device_owner_in_sibling() {
+    local target_path="$1"
+    local entry p owner
+    for entry in "${SIBLING_OWNED_DEVS[@]}"; do
+        p="${entry%%|*}"
+        owner="${entry#*|}"
+        if [[ "$p" == "$target_path" ]]; then
+            printf '%s\n' "$owner"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ------------------------------------------------------------------------------
 # Host Device Discovery
 # ------------------------------------------------------------------------------
 discover_host_devices() {
@@ -802,6 +907,12 @@ discover_host_devices() {
 
         # Only allow standard USB serial (188) and CDC ACM (166) character majors
         if [[ "$maj_dec" -ne 188 && "$maj_dec" -ne 166 ]]; then
+            continue
+        fi
+
+        local sib_owner=""
+        if sib_owner="$(device_owner_in_sibling "$dev_path")"; then
+            EXCLUDED_NOTES+=("Serial device owned by sibling container '${sib_owner}': ${dev_path} — detach from ${sib_owner} first")
             continue
         fi
 
@@ -906,6 +1017,12 @@ discover_host_devices() {
         # Strictly block USB device backing protected parent Wi-Fi interface
         if usb_backs_protected_iface "$sysfs_dir"; then
             EXCLUDED_NOTES+=("USB parent NIC excluded: ${bus_num}:${dev_num} (${vid}:${pid} ${desc}) — protected host uplink")
+            continue
+        fi
+
+        local usb_sib_owner=""
+        if usb_sib_owner="$(device_owner_in_sibling "$dev_path")"; then
+            EXCLUDED_NOTES+=("USB device owned by sibling container '${usb_sib_owner}': ${bus_num}:${dev_num} (${vid}:${pid} ${desc}) — detach from ${usb_sib_owner} first")
             continue
         fi
 
@@ -1114,6 +1231,14 @@ print_discovery_summary() {
             printf '  %s•%s %s\n' "$C_GREEN" "$C_RESET" "${ATT_LABEL[$i]}"
         done
     fi
+
+    if (( ${#SIBLING_ATT_LABELS[@]} > 0 )); then
+        print_section "Attached Inside Sibling Container(s)"
+        local s_lbl
+        for s_lbl in "${SIBLING_ATT_LABELS[@]}"; do
+            printf '  %s•%s %s\n' "$C_YELLOW" "$C_RESET" "$s_lbl"
+        done
+    fi
     printf '\n'
 }
 
@@ -1215,6 +1340,14 @@ attach_char_node() {
         return 1
     fi
 
+    # Prevent attaching a char node currently owned by a running sibling container
+    discover_sibling_owned_devices
+    local cur_sib_owner=""
+    if cur_sib_owner="$(device_owner_in_sibling "$dev_path")"; then
+        tag_err "REFUSED: '${dev_path}' is already attached to running container '${cur_sib_owner}'. Detach it there first."
+        return 1
+    fi
+
     local maj_hex min_hex maj_dec min_dec
     maj_hex="$(stat -c '%t' "$dev_path" 2>/dev/null || true)"
     min_hex="$(stat -c '%T' "$dev_path" 2>/dev/null || true)"
@@ -1279,6 +1412,9 @@ attach_char_node() {
         if [ "$dtype" = "serial" ] && getent group dialout >/dev/null 2>&1; then
             grp="dialout"
             usermod -aG dialout "$target_user" >/dev/null 2>&1 || true
+        elif [ "$dtype" = "serial" ] && getent group uucp >/dev/null 2>&1; then
+            grp="uucp"
+            usermod -aG uucp "$target_user" >/dev/null 2>&1 || true
         elif getent group plugdev >/dev/null 2>&1; then
             grp="plugdev"
             usermod -aG plugdev "$target_user" >/dev/null 2>&1 || true
@@ -1365,11 +1501,13 @@ ensure_container_running_interactive() {
     fi
 
     if [[ -x "$INSTALLED_CLI" ]]; then
-        "$INSTALLED_CLI" start
+        "$INSTALLED_CLI" start --target "$PENTEST_CONTAINER"
+    elif [[ -x "${SCRIPT_DIR}/../kalighost.sh" ]]; then
+        "${SCRIPT_DIR}/../kalighost.sh" start --target "$PENTEST_CONTAINER"
     elif [[ -r "${SCRIPT_DIR}/pentest.sh" ]]; then
         # shellcheck disable=SC1091
-        source "${SCRIPT_DIR}/pentest.sh"
-        pentest
+        _KALIGHOST_INTERNAL_RUNTIME=1 source "${SCRIPT_DIR}/pentest.sh"
+        _KALIGHOST_INTERNAL_RUNTIME=1 pentest
     else
         docker start "$PENTEST_CONTAINER" >/dev/null
     fi
@@ -1612,6 +1750,7 @@ main() {
     init_colors
 
     discover_protected_interfaces
+    discover_sibling_owned_devices
     discover_host_devices
     discover_attached_devices
 
